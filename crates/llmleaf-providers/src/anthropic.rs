@@ -750,9 +750,15 @@ fn message_to_anthropic(msg: &Message, signed_thinking_only: bool) -> Value {
         })
         .map(|p| match p {
             ContentPart::Text { text } => json!({ "type": "text", "text": text }),
-            ContentPart::ImageUrl { url, .. } => {
-                json!({ "type": "image", "source": { "type": "url", "url": url } })
-            }
+            // Anthropic's `url` source must be fetchable; a `data:` URL there fails the whole request,
+            // so inline bytes go out as a `base64` source instead.
+            ContentPart::ImageUrl { url, .. } => match crate::split_base64_data_url(url) {
+                Some((media_type, data)) => json!({
+                    "type": "image",
+                    "source": { "type": "base64", "media_type": media_type, "data": data },
+                }),
+                None => json!({ "type": "image", "source": { "type": "url", "url": url } }),
+            },
             // Guarded before request mapping; this arm keeps the mapper exhaustive for tests and makes
             // accidental direct use visibly invalid rather than converting audio into another type.
             ContentPart::InputAudio { .. } => Value::Null,
@@ -1251,6 +1257,25 @@ fn anthropic_model_to_info(value: &Value) -> Option<ModelInfo> {
         (None, None) => None,
         _ => Some(on_demand == Some(true) || threshold == Some(true)),
     };
+    // Publish image input in the OpenRouter-style `architecture` block that `GET /v1/models` serves,
+    // so consumers can tell vision models apart. Only `text` and `image` are listed: llmleaf has no
+    // canonical file part, so advertising `pdf_input` as `file` would promise a request it rejects.
+    if let Some(image) = value
+        .pointer("/capabilities/image_input/supported")
+        .and_then(Value::as_bool)
+    {
+        let inputs: &[&str] = if image { &["text", "image"] } else { &["text"] };
+        info.extra.insert(
+            "architecture".into(),
+            json!({
+                "modality": format!("{}->text", inputs.join("+")),
+                "input_modalities": inputs,
+                "output_modalities": ["text"],
+                "tokenizer": "Other",
+                "instruct_type": Value::Null,
+            }),
+        );
+    }
     // max_thinking / pricing have no field in this API — left None, enhanced from the bundled dataset.
     for key in ["created_at", "capabilities", "type"] {
         if let Some(v) = value.get(key) {
@@ -1878,6 +1903,61 @@ mod tests {
                 signature: None,
             }]
         );
+    }
+
+    #[test]
+    fn data_url_image_becomes_base64_source_and_remote_url_stays_url() {
+        let msg = Message {
+            role: Role::User,
+            content: vec![
+                ContentPart::ImageUrl {
+                    url: "data:image/png;base64,iVBORw0KGgo=".into(),
+                    detail: None,
+                },
+                ContentPart::ImageUrl {
+                    url: "https://example.com/cat.png".into(),
+                    detail: None,
+                },
+            ],
+            tool_calls: vec![],
+            tool_call_id: None,
+            name: None,
+        };
+        let wire = message_to_anthropic(&msg, false);
+        assert_eq!(
+            wire["content"][0],
+            json!({ "type": "image", "source": {
+                "type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo=" } })
+        );
+        assert_eq!(
+            wire["content"][1],
+            json!({ "type": "image", "source": { "type": "url", "url": "https://example.com/cat.png" } })
+        );
+    }
+
+    #[test]
+    fn catalog_image_input_capability_becomes_architecture() {
+        let vision = anthropic_model_to_info(&json!({"id":"claude-opus-5-5","capabilities":{
+            "image_input":{"supported":true},"pdf_input":{"supported":true}}}))
+        .unwrap();
+        assert_eq!(
+            vision.extra["architecture"]["input_modalities"],
+            json!(["text", "image"])
+        );
+        assert_eq!(
+            vision.extra["architecture"]["output_modalities"],
+            json!(["text"])
+        );
+        let text_only = anthropic_model_to_info(&json!({"id":"claude-old","capabilities":{
+            "image_input":{"supported":false}}}))
+        .unwrap();
+        assert_eq!(
+            text_only.extra["architecture"]["input_modalities"],
+            json!(["text"])
+        );
+        // No capability tree: nothing is claimed, the dataset may fill it in.
+        let unknown = anthropic_model_to_info(&json!({"id":"claude-x"})).unwrap();
+        assert!(!unknown.extra.contains_key("architecture"));
     }
 
     #[test]

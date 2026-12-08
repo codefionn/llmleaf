@@ -400,7 +400,13 @@ fn message_to_gemini(msg: &Message) -> Value {
         .iter()
         .filter_map(|p| match p {
             ContentPart::Text { text } => Some(json!({ "text": text })),
-            ContentPart::ImageUrl { url, .. } => Some(json!({ "fileData": { "fileUri": url } })),
+            // `fileUri` takes an uploaded/remote file; inline bytes must ride as `inlineData`.
+            ContentPart::ImageUrl { url, .. } => Some(match crate::split_base64_data_url(url) {
+                Some((mime_type, data)) => {
+                    json!({ "inlineData": { "mimeType": mime_type, "data": data } })
+                }
+                None => json!({ "fileData": { "fileUri": url } }),
+            }),
             ContentPart::InputAudio { data, format } => {
                 let mime_type = audio_mime_type(format)
                     .expect("audio format preflighted before Gemini request mapping");
@@ -926,6 +932,35 @@ mod tests {
         assert_eq!(wire["generationConfig"]["maxOutputTokens"], 256);
         // No thinking requested -> no thinkingConfig.
         assert!(wire["generationConfig"].get("thinkingConfig").is_none());
+    }
+
+    #[test]
+    fn data_url_image_maps_to_inline_data() {
+        let msg = Message {
+            role: Role::User,
+            content: vec![
+                ContentPart::ImageUrl {
+                    url: "data:image/jpeg;base64,/9j/4AAQ".into(),
+                    detail: None,
+                },
+                ContentPart::ImageUrl {
+                    url: "gs://bucket/cat.png".into(),
+                    detail: None,
+                },
+            ],
+            tool_calls: vec![],
+            tool_call_id: None,
+            name: None,
+        };
+        let wire = message_to_gemini(&msg);
+        assert_eq!(
+            wire["parts"][0],
+            json!({ "inlineData": { "mimeType": "image/jpeg", "data": "/9j/4AAQ" } })
+        );
+        assert_eq!(
+            wire["parts"][1],
+            json!({ "fileData": { "fileUri": "gs://bucket/cat.png" } })
+        );
     }
 
     #[test]

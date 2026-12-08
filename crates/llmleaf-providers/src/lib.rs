@@ -141,3 +141,35 @@ pub fn known_kinds() -> Vec<&'static str> {
     kinds.extend_from_slice(Brand::kinds());
     kinds
 }
+
+/// Split a base64 `data:` URL into its media type and payload: `data:image/png;base64,AAAA` gives
+/// `("image/png", "AAAA")`. Parameters between the media type and `;base64` are dropped. `None` for
+/// anything else: a remote URL, a non-base64 data URL, or one with no media type. Providers whose wire
+/// format has a separate inline-bytes shape (Anthropic `base64` image source, Gemini `inlineData`)
+/// use this, because they reject a `data:` URL where they expect a fetchable one.
+pub(crate) fn split_base64_data_url(url: &str) -> Option<(&str, &str)> {
+    let rest = url.strip_prefix("data:")?;
+    let (head, data) = rest.split_once(";base64,")?;
+    let mime = head.split(';').next().unwrap_or_default().trim();
+    (!mime.is_empty() && !data.is_empty()).then_some((mime, data))
+}
+
+#[cfg(test)]
+mod data_url_tests {
+    use super::split_base64_data_url as split;
+
+    #[test]
+    fn splits_base64_data_urls_only() {
+        assert_eq!(
+            split("data:image/png;base64,QUJD"),
+            Some(("image/png", "QUJD"))
+        );
+        assert_eq!(
+            split("data:image/svg+xml;charset=utf-8;base64,QUJD"),
+            Some(("image/svg+xml", "QUJD"))
+        );
+        assert_eq!(split("https://x/y.png"), None);
+        assert_eq!(split("data:text/plain,hello"), None);
+        assert_eq!(split("data:;base64,QUJD"), None);
+    }
+}
