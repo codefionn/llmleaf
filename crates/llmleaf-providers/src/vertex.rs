@@ -33,7 +33,7 @@ use serde_json::{json, Map, Value};
 use std::sync::Arc;
 
 use crate::gemini::{
-    ensure_audio_input_supported, gemini_sse_to_stream, gemini_to_chunks, request_to_gemini,
+    ensure_supported, gemini_sse_to_stream, gemini_to_chunks, query_escape, request_to_gemini,
 };
 use crate::http::{post_json, send_checked};
 use crate::transport::{HttpRequest, HttpTransport, Transports};
@@ -126,7 +126,9 @@ impl Provider for VertexProvider {
         for _ in 0..100 {
             let mut url = format!("{host}/v1beta1/publishers/{publisher}/models?pageSize=200");
             if let Some(tok) = &page_token {
-                url.push_str(&format!("&pageToken={tok}"));
+                // Opaque tokens may hold `+`, `/` or `=`; unescaped they corrupt the query.
+                url.push_str("&pageToken=");
+                url.push_str(&query_escape(tok));
             }
             let req = self.auth(HttpRequest::get(&url), cx);
             let value = post_json(&*self.http, req).await?;
@@ -142,7 +144,7 @@ impl Provider for VertexProvider {
     }
 
     async fn chat(&self, req: ChatRequest, cx: &ProviderCx) -> Result<ResponseStream, ModelError> {
-        ensure_audio_input_supported(&req, self.name())?;
+        ensure_supported(&req, self.name())?;
         let use_stream = cx.use_upstream_streaming(req.stream, true);
         let method = if use_stream {
             "streamGenerateContent?alt=sse"
@@ -150,7 +152,9 @@ impl Provider for VertexProvider {
             "generateContent"
         };
         let url = format!("{}:{method}", self.resource_base(cx, &req.model)?);
-        // Same body the live Gemini chat path builds — Vertex's generateContent schema is identical.
+        // Same body the live Gemini chat path builds — Vertex's generateContent schema is identical
+        // (thought signatures, `thinkingLevel`, `parametersJsonSchema` and `responseJsonSchema`
+        // included). The Gemini-API-only request fields `store` and `serviceTier` are never emitted.
         let body = request_to_gemini(&req);
         let http_req = self.auth(HttpRequest::post(&url).json(body), cx);
         if use_stream {

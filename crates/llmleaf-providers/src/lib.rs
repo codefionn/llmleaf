@@ -142,6 +142,18 @@ pub fn known_kinds() -> Vec<&'static str> {
     kinds
 }
 
+/// Prefix that marks a canonical [`llmleaf_model::ContentPart::RedactedThinking`] block as a Gemini
+/// thought signature (see `gemini.rs`). Gemini signatures ride as redacted reasoning so every consumer
+/// dialect replays them, but no other upstream can read one: Anthropic would reject it as a corrupt
+/// `redacted_thinking` block and OpenAI as undecryptable `encrypted_content`. So after a fallback away
+/// from Gemini mid-conversation, every other wire leaves such a block out ([`is_gemini_signature`]).
+pub(crate) const GEMINI_SIGNATURE_TAG: &str = "gemini-thought-signature:";
+
+/// Whether a redacted-reasoning payload is a Gemini thought signature ([`GEMINI_SIGNATURE_TAG`]).
+pub(crate) fn is_gemini_signature(data: &str) -> bool {
+    data.starts_with(GEMINI_SIGNATURE_TAG)
+}
+
 /// Split a base64 `data:` URL into its media type and payload: `data:image/png;base64,AAAA` gives
 /// `("image/png", "AAAA")`. Parameters between the media type and `;base64` are dropped. `None` for
 /// anything else: a remote URL, a non-base64 data URL, or one with no media type. Providers whose wire

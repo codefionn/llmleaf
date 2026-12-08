@@ -13,8 +13,17 @@
 //!     A tool *result* is matched back to its call by name, so a round-trip needs the canonical message's
 //!     `name` set (it becomes Ollama's `tool_name`); when absent it is omitted rather than guessed.
 //!   - **reasoning** is requested with `think` (the canonical effort ladder → `low`/`medium`/`high`/
-//!     `max`) and streamed back under `message.thinking`; like every other provider here, the reasoning
-//!     trace has no canonical channel, so it is not folded into the answer stream.
+//!     `max`) and streamed back under `message.thinking`, which maps to canonical
+//!     [`StreamChunk::Thinking`] (never folded into the answer). On replay, an assistant turn's
+//!     [`ContentPart::Thinking`] text goes back out as that message's `thinking` field, which is where
+//!     Ollama's own OpenAI shim puts a replayed `reasoning` (gpt-oss renders it in tool-call chains).
+//!   - **OpenAI-dialect knobs the native API spells differently** are mapped exactly as Ollama's own
+//!     OpenAI shim (`openai.FromChatRequest`) maps them, instead of being forwarded at the top level
+//!     where `/api/chat` silently ignores them: `seed`/`frequency_penalty`/`presence_penalty` (and
+//!     Anthropic's `top_k`) move into `options`; `response_format` (chat) or `text.format`
+//!     (Responses) becomes `format` (`json_schema` → the schema, `json_object` → `"json"`).
+//!   - **images** must be inline: `images` carries raw base64 and Ollama fetches no URLs, so a remote
+//!     image URL is refused as `Unsupported` (the router can fall through) instead of being dropped.
 //!   - **the catalog** comes from `GET /api/tags`, enriched per-model from `POST /api/show` for the
 //!     real capability set (→ modality) and context length (`<arch>.context_length`) — neither of which
 //!     `/api/tags` reports. Modality is read from declared capabilities, never guessed from the id (SOUL).
@@ -102,6 +111,15 @@ impl Provider for OllamaProvider {
                 "provider 'ollama' does not support audio input in chat".into(),
             ));
         }
+        // `images` is raw base64 and Ollama fetches nothing, so a remote image URL cannot be sent.
+        // Refuse rather than silently strip it from the prompt (principle 7); `Unsupported` lets the
+        // router fall through to a provider that can fetch it.
+        if has_remote_image(&req) {
+            return Err(ModelError::Unsupported(
+                "provider 'ollama' accepts only inline (base64/data:) images, not image URLs"
+                    .into(),
+            ));
+        }
         let url = format!("{}/api/chat", self.endpoint(cx));
         let use_stream = cx.use_upstream_streaming(req.stream, true);
         let body = request_to_ollama(&req, cx.setting_str("keep_alive"), use_stream);
@@ -109,9 +127,9 @@ impl Provider for OllamaProvider {
         if !use_stream {
             let value = post_json(&*self.http, http_req).await?;
             let mut seen_start = false;
-            let mut saw_tool = false;
+            let mut tool_calls = 0;
             return Ok(Box::pin(stream::iter(
-                ollama_chunk_to_canonical(&value, &mut seen_start, &mut saw_tool)
+                ollama_chunk_to_canonical(&value, &mut seen_start, &mut tool_calls)
                     .into_iter()
                     .map(Ok),
             )));
@@ -124,7 +142,7 @@ impl Provider for OllamaProvider {
             let mut bytes = resp.body;
             let mut buf: Vec<u8> = Vec::with_capacity(1024);
             let mut seen_start = false;
-            let mut saw_tool = false;
+            let mut tool_calls = 0;
             while let Some(item) = bytes.next().await {
                 let chunk = match item {
                     Ok(b) => b,
@@ -145,7 +163,7 @@ impl Provider for OllamaProvider {
                                 });
                                 return;
                             }
-                            for c in ollama_chunk_to_canonical(&v, &mut seen_start, &mut saw_tool) {
+                            for c in ollama_chunk_to_canonical(&v, &mut seen_start, &mut tool_calls) {
                                 yield Ok(c);
                             }
                         }
@@ -211,10 +229,14 @@ impl Provider for OllamaProvider {
 fn request_to_ollama(req: &ChatRequest, keep_alive: Option<&str>, stream: bool) -> Value {
     let mut obj = Map::new();
     obj.insert("model".into(), json!(req.model));
-    obj.insert(
-        "messages".into(),
-        Value::Array(req.messages.iter().map(message_to_ollama).collect()),
-    );
+    // Each message sees the turns before it, so a tool result can find the call it answers.
+    let messages = req
+        .messages
+        .iter()
+        .enumerate()
+        .map(|(i, m)| message_to_ollama(m, &req.messages[..i]))
+        .collect();
+    obj.insert("messages".into(), Value::Array(messages));
 
     // Sampling lives under a flat `options` object on the native API. Seed it from any consumer-supplied
     // runner options in `extra` (`num_ctx`, `seed`, `num_gpu`, …) so they survive, then layer the modeled
@@ -226,6 +248,15 @@ fn request_to_ollama(req: &ChatRequest, keep_alive: Option<&str>, stream: bool) 
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
+    // Top-level sampling knobs `/api/chat` only reads from `options` (it ignores them at the top
+    // level). An explicit `options.<key>` from the consumer wins over the same top-level key.
+    for key in LIFTED_OPTIONS {
+        if let Some(v) = req.extra.get(*key).filter(|v| !v.is_null()) {
+            options
+                .entry((*key).to_string())
+                .or_insert_with(|| v.clone());
+        }
+    }
     if let Some(v) = req.temperature {
         options.insert("temperature".into(), json!(v));
     }
@@ -268,12 +299,57 @@ fn request_to_ollama(req: &ChatRequest, keep_alive: Option<&str>, stream: bool) 
     if let Some(ka) = keep_alive {
         obj.insert("keep_alive".into(), json!(ka));
     }
+    // OpenAI structured output → Ollama `format`, unless the consumer sent a native `format`.
+    if !req.extra.contains_key("format") {
+        if let Some(format) = structured_format(&req.extra) {
+            obj.insert("format".into(), format);
+        }
+    }
 
     for (k, v) in &req.extra {
+        // Keys mapped above went where Ollama reads them; at the top level they would be ignored.
+        if k == "response_format" || LIFTED_OPTIONS.contains(&k.as_str()) {
+            continue;
+        }
         obj.entry(k.clone()).or_insert_with(|| v.clone());
     }
     obj.insert("stream".into(), json!(stream));
     Value::Object(obj)
+}
+
+/// Consumer sampling fields that `/api/chat` accepts only inside `options`. The OpenAI ones are the
+/// set Ollama's own OpenAI shim moves there (`openai.FromChatRequest`); `top_k` (Anthropic) is a
+/// native Ollama option with the same meaning.
+const LIFTED_OPTIONS: &[&str] = &["seed", "frequency_penalty", "presence_penalty", "top_k"];
+
+/// OpenAI structured-output request → Ollama's `format` (a JSON schema, or `"json"` for plain JSON
+/// mode), mirroring Ollama's own OpenAI shim. Reads Chat Completions' `response_format`
+/// (`{type, json_schema: {schema}}`) or else the Responses dialect's `text.format` (`{type, schema}`).
+/// `type: "text"` (or anything unrecognized) yields `None`: unconstrained output, the default.
+fn structured_format(extra: &Map<String, Value>) -> Option<Value> {
+    let (spec, chat) = match extra.get("response_format") {
+        Some(rf) if rf.is_object() => (rf, true),
+        _ => (extra.get("text")?.get("format")?, false),
+    };
+    match spec.get("type")?.as_str()? {
+        "json_object" => Some(json!("json")),
+        "json_schema" => {
+            let schema = if chat {
+                spec.get("json_schema")?.get("schema")
+            } else {
+                spec.get("schema")
+            };
+            schema.filter(|s| s.is_object()).cloned()
+        }
+        _ => None,
+    }
+}
+
+/// Whether any image part is a URL Ollama would have to fetch (it fetches none).
+fn has_remote_image(req: &ChatRequest) -> bool {
+    req.messages.iter().flat_map(|m| &m.content).any(
+        |part| matches!(part, ContentPart::ImageUrl { url, .. } if ollama_image_b64(url).is_none()),
+    )
 }
 
 /// Map the canonical thinking ladder to Ollama's `think` string. Ollama accepts `low`/`medium`/`high`/
@@ -288,7 +364,9 @@ fn think_value(t: Thinking) -> &'static str {
     }
 }
 
-fn message_to_ollama(msg: &Message) -> Value {
+/// One canonical message → an Ollama message. `prior` is the conversation before `msg`, used only to
+/// name a tool result's tool when the consumer's dialect identified it by call id alone.
+fn message_to_ollama(msg: &Message, prior: &[Message]) -> Value {
     let role = match msg.role {
         Role::System => "system",
         Role::User => "user",
@@ -300,6 +378,7 @@ fn message_to_ollama(msg: &Message) -> Value {
 
     // Content is a flat string; images ride alongside as a parallel array of bare base64 strings.
     let mut text = String::new();
+    let mut thinking = String::new();
     let mut images: Vec<String> = Vec::new();
     for part in &msg.content {
         match part {
@@ -312,20 +391,35 @@ fn message_to_ollama(msg: &Message) -> Value {
             ContentPart::InputAudio { .. } => {
                 // `Provider::chat` rejects this request before mapping.
             }
-            // Reasoning blocks do not port across providers and Ollama has no slot for them; skip.
-            ContentPart::Thinking { .. }
-            | ContentPart::RedactedThinking { .. }
-            | ContentPart::Compaction { .. } => {}
+            // Open reasoning text replays as the message's `thinking` field (Ollama has no signature
+            // slot, so a signature is meaningless here and is not sent).
+            ContentPart::Thinking { thinking: t, .. } => thinking.push_str(t),
+            // Opaque/encrypted blocks belong to another upstream and Ollama cannot read them; skip.
+            ContentPart::RedactedThinking { .. } | ContentPart::Compaction { .. } => {}
         }
     }
     obj.insert("content".into(), json!(text));
+    if !thinking.is_empty() {
+        obj.insert("thinking".into(), json!(thinking));
+    }
     if !images.is_empty() {
         obj.insert("images".into(), json!(images));
     }
 
-    // Tool result: Ollama names the answered tool with `tool_name` (and accepts `tool_call_id`).
+    // Tool result: Ollama names the answered tool with `tool_name` (and accepts `tool_call_id`). The
+    // OpenAI dialects carry only the call id, so the name is looked up from the assistant call with
+    // that id, latest first (Ollama's own OpenAI shim does the same: `nameFromToolCallID`).
     if msg.role == Role::Tool {
-        if let Some(name) = &msg.name {
+        let name = msg.name.as_deref().or_else(|| {
+            let id = msg.tool_call_id.as_deref()?;
+            prior
+                .iter()
+                .rev()
+                .flat_map(|m| &m.tool_calls)
+                .find(|c| c.id == id)
+                .map(|c| c.name.as_str())
+        });
+        if let Some(name) = name {
             obj.insert("tool_name".into(), json!(name));
         }
         if let Some(id) = &msg.tool_call_id {
@@ -377,13 +471,14 @@ fn ollama_image_b64(url: &str) -> Option<String> {
 
 /// One NDJSON object → canonical chunks. The opening [`StreamChunk::Start`] is emitted on the first
 /// line (Ollama assigns no response id, so it stays empty — the model id rides through); content and
+/// `message.thinking` becomes [`StreamChunk::Thinking`] ahead of any answer text on the same line;
 /// tool-call deltas follow; the `done:true` line yields the terminal [`StreamChunk::Finish`] and the
-/// [`StreamChunk::Usage`] folded from `prompt_eval_count`/`eval_count`. `message.thinking` is not
-/// surfaced — the canonical stream has no reasoning channel (same as every other provider here).
+/// [`StreamChunk::Usage`] folded from `prompt_eval_count`/`eval_count`/`prompt_eval_cached_count`.
+/// `tool_calls` counts the calls seen so far in this response (see the index note below).
 fn ollama_chunk_to_canonical(
     v: &Value,
     seen_start: &mut bool,
-    saw_tool: &mut bool,
+    tool_calls: &mut u32,
 ) -> Vec<StreamChunk> {
     let mut out = Vec::new();
 
@@ -402,6 +497,18 @@ fn ollama_chunk_to_canonical(
 
     let message = v.get("message");
 
+    if let Some(thinking) = message
+        .and_then(|m| m.get("thinking"))
+        .and_then(Value::as_str)
+    {
+        if !thinking.is_empty() {
+            out.push(StreamChunk::Thinking {
+                index: 0,
+                delta: thinking.to_string(),
+            });
+        }
+    }
+
     if let Some(content) = message
         .and_then(|m| m.get("content"))
         .and_then(Value::as_str)
@@ -414,19 +521,19 @@ fn ollama_chunk_to_canonical(
         }
     }
 
-    if let Some(tool_calls) = message
+    if let Some(calls) = message
         .and_then(|m| m.get("tool_calls"))
         .and_then(Value::as_array)
     {
-        for tc in tool_calls {
+        for tc in calls {
             let func = tc.get("function");
             // Ollama delivers complete tool calls (not fragmented), so `arguments` is a whole object —
-            // re-serialized to the canonical raw-JSON string. `index` is Ollama's own per-call index.
+            // re-serialized to the canonical raw-JSON string. The canonical index is our own running
+            // count rather than Ollama's `function.index`: that field is set per model parser and not
+            // every parser sets it, and a repeated index would merge two calls into one downstream.
             let arguments = func.and_then(|f| f.get("arguments")).map(|a| a.to_string());
-            let index = func
-                .and_then(|f| f.get("index"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0) as u32;
+            let index = *tool_calls;
+            *tool_calls += 1;
             out.push(StreamChunk::ToolCall {
                 index: 0,
                 call: ToolCallDelta {
@@ -439,12 +546,11 @@ fn ollama_chunk_to_canonical(
                     arguments,
                 },
             });
-            *saw_tool = true;
         }
     }
 
     if v.get("done").and_then(Value::as_bool).unwrap_or(false) {
-        let reason = if *saw_tool {
+        let reason = if *tool_calls > 0 {
             FinishReason::ToolCalls
         } else {
             v.get("done_reason")
@@ -455,17 +561,17 @@ fn ollama_chunk_to_canonical(
         out.push(StreamChunk::Finish { index: 0, reason });
 
         // Ollama reports input/output token counts but no aggregate; sum them for `total`.
-        let prompt = v
-            .get("prompt_eval_count")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let completion = v.get("eval_count").and_then(Value::as_u64).unwrap_or(0);
+        // `prompt_eval_count` is the whole prompt; `prompt_eval_cached_count` is the part served from
+        // the KV cache (a subset, like OpenAI's `cached_tokens`), absent when nothing was cached.
+        let count = |key| v.get(key).and_then(Value::as_u64).unwrap_or(0);
+        let prompt = count("prompt_eval_count");
+        let completion = count("eval_count");
         out.push(StreamChunk::Usage(Usage {
             prompt_tokens: prompt,
             completion_tokens: completion,
             total_tokens: prompt + completion,
             cost_usd: None,
-            cache_read_tokens: 0,
+            cache_read_tokens: count("prompt_eval_cached_count"),
             cache_creation_tokens: 0,
         }));
     }
@@ -474,7 +580,7 @@ fn ollama_chunk_to_canonical(
 }
 
 /// Map Ollama's `done_reason` to the canonical finish reason. `length` is the output/context cap; a
-/// tool-call turn is classified upstream of this (`saw_tool`); everything else — `stop`, the load/unload
+/// tool-call turn is classified upstream of this (the tool-call count); everything else — `stop`, the load/unload
 /// housekeeping reasons, and unknown values — is a normal stop.
 fn map_done_reason(reason: &str) -> FinishReason {
     match reason {
@@ -777,7 +883,7 @@ mod tests {
             tool_call_id: Some("call_1".into()),
             name: Some("get_weather".into()),
         };
-        let wire = message_to_ollama(&result);
+        let wire = message_to_ollama(&result, &[]);
         assert_eq!(wire["role"], "tool");
         assert_eq!(wire["content"], "11 degrees");
         assert_eq!(wire["tool_name"], "get_weather");
@@ -801,7 +907,7 @@ mod tests {
             tool_call_id: None,
             name: None,
         };
-        let wire = message_to_ollama(&msg);
+        let wire = message_to_ollama(&msg, &[]);
         assert_eq!(wire["content"], "describe");
         assert_eq!(wire["images"][0], "iVBORw0KGgo="); // prefix stripped
                                                        // A remote URL the native API can't fetch is skipped (no `images` produced).
@@ -812,21 +918,21 @@ mod tests {
     #[test]
     fn parses_ndjson_content_then_final_stats() {
         let mut seen_start = false;
-        let mut saw_tool = false;
+        let mut tool_calls = 0;
         // First line: model + content delta → Start, then Content.
         let first = json!({
             "model": "qwen3",
             "message": { "role": "assistant", "content": "Hel", "thinking": "" },
             "done": false
         });
-        let c0 = ollama_chunk_to_canonical(&first, &mut seen_start, &mut saw_tool);
+        let c0 = ollama_chunk_to_canonical(&first, &mut seen_start, &mut tool_calls);
         assert!(
             matches!(&c0[0], StreamChunk::Start { id, model } if id.is_empty() && model == "qwen3")
         );
         assert!(matches!(&c0[1], StreamChunk::Content { delta, .. } if delta == "Hel"));
         // A later line emits no Start again.
         let mid = json!({ "model": "qwen3", "message": { "content": "lo" }, "done": false });
-        let c1 = ollama_chunk_to_canonical(&mid, &mut seen_start, &mut saw_tool);
+        let c1 = ollama_chunk_to_canonical(&mid, &mut seen_start, &mut tool_calls);
         assert!(matches!(c1.as_slice(), [StreamChunk::Content { delta, .. }] if delta == "lo"));
         // Final line: done:true with stats → Finish then Usage.
         let last = json!({
@@ -837,7 +943,7 @@ mod tests {
             "prompt_eval_count": 26,
             "eval_count": 282
         });
-        let c2 = ollama_chunk_to_canonical(&last, &mut seen_start, &mut saw_tool);
+        let c2 = ollama_chunk_to_canonical(&last, &mut seen_start, &mut tool_calls);
         assert!(matches!(
             c2[0],
             StreamChunk::Finish {
@@ -853,7 +959,7 @@ mod tests {
     #[test]
     fn tool_call_chunk_sets_tool_finish_and_object_args() {
         let mut seen_start = false;
-        let mut saw_tool = false;
+        let mut tool_calls = 0;
         let line = json!({
             "model": "qwen3",
             "message": {
@@ -866,7 +972,7 @@ mod tests {
             "done": true,
             "done_reason": "stop"
         });
-        let chunks = ollama_chunk_to_canonical(&line, &mut seen_start, &mut saw_tool);
+        let chunks = ollama_chunk_to_canonical(&line, &mut seen_start, &mut tool_calls);
         // Start, ToolCall, Finish(ToolCalls), Usage.
         match chunks
             .iter()
@@ -977,6 +1083,224 @@ mod tests {
         );
         assert_eq!(emb.modality, Some(Modality::Embedding));
         assert_eq!(emb.max_context, Some(512));
+    }
+
+    fn chat(messages: Vec<Message>, extra: Map<String, Value>) -> ChatRequest {
+        ChatRequest {
+            model: "qwen3".into(),
+            messages,
+            max_tokens: None,
+            temperature: None,
+            top_p: None,
+            stop: vec![],
+            stream: false,
+            tools: vec![],
+            tool_choice: None,
+            thinking: None,
+            extra,
+        }
+    }
+
+    #[test]
+    fn thinking_streams_as_thinking_chunks_before_content() {
+        let mut seen_start = false;
+        let mut tool_calls = 0;
+        let line = json!({
+            "model": "qwen3",
+            "message": { "role": "assistant", "content": "4", "thinking": "2+2" },
+            "done": false
+        });
+        let c = ollama_chunk_to_canonical(&line, &mut seen_start, &mut tool_calls);
+        assert!(matches!(&c[1], StreamChunk::Thinking { index: 0, delta } if delta == "2+2"));
+        assert!(matches!(&c[2], StreamChunk::Content { delta, .. } if delta == "4"));
+    }
+
+    #[test]
+    fn assistant_thinking_replays_as_thinking_field() {
+        let msg = Message {
+            role: Role::Assistant,
+            content: vec![
+                ContentPart::Thinking {
+                    thinking: "need weather".into(),
+                    signature: Some("sig".into()),
+                },
+                ContentPart::RedactedThinking {
+                    data: "opaque".into(),
+                },
+                ContentPart::Text { text: "ok".into() },
+            ],
+            tool_calls: vec![],
+            tool_call_id: None,
+            name: None,
+        };
+        let wire = message_to_ollama(&msg, &[]);
+        assert_eq!(wire["thinking"], "need weather");
+        assert_eq!(wire["content"], "ok");
+        // No thinking parts → no field at all.
+        assert!(message_to_ollama(&user("hi"), &[])
+            .get("thinking")
+            .is_none());
+    }
+
+    #[test]
+    fn tool_result_name_is_looked_up_by_call_id() {
+        let call = |id: &str, name: &str| ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments: "{}".into(),
+        };
+        let assistant = Message {
+            role: Role::Assistant,
+            content: vec![],
+            tool_calls: vec![call("call_1", "get_weather"), call("call_2", "get_time")],
+            tool_call_id: None,
+            name: None,
+        };
+        // OpenAI-dialect tool result: id only, no name.
+        let result = Message {
+            role: Role::Tool,
+            content: vec![ContentPart::Text {
+                text: "12:00".into(),
+            }],
+            tool_calls: vec![],
+            tool_call_id: Some("call_2".into()),
+            name: None,
+        };
+        let req = chat(vec![user("q"), assistant, result], Map::new());
+        let wire = request_to_ollama(&req, None, true);
+        assert_eq!(wire["messages"][2]["tool_name"], "get_time");
+        assert_eq!(wire["messages"][2]["tool_call_id"], "call_2");
+        // An id that matches no earlier call stays unnamed rather than guessed.
+        let orphan = Message {
+            role: Role::Tool,
+            content: vec![],
+            tool_calls: vec![],
+            tool_call_id: Some("call_9".into()),
+            name: None,
+        };
+        assert!(message_to_ollama(&orphan, &req.messages)
+            .get("tool_name")
+            .is_none());
+    }
+
+    #[test]
+    fn tool_calls_across_lines_get_distinct_indices() {
+        let mut seen_start = false;
+        let mut tool_calls = 0;
+        // Two calls on separate lines, neither carrying a usable `function.index`.
+        let line = |name: &str| {
+            json!({ "model": "m", "message": { "tool_calls": [
+                { "id": "call_x", "function": { "index": 0, "name": name, "arguments": {} } }
+            ] }, "done": false })
+        };
+        let indices: Vec<u32> = [line("a"), line("b")]
+            .iter()
+            .flat_map(|l| ollama_chunk_to_canonical(l, &mut seen_start, &mut tool_calls))
+            .filter_map(|c| match c {
+                StreamChunk::ToolCall { call, .. } => Some(call.index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(indices, vec![0, 1]);
+    }
+
+    #[test]
+    fn usage_reports_cached_prompt_tokens() {
+        let mut seen_start = true;
+        let mut tool_calls = 0;
+        let last = json!({
+            "done": true, "done_reason": "stop",
+            "prompt_eval_count": 100, "prompt_eval_cached_count": 80, "eval_count": 5
+        });
+        let c = ollama_chunk_to_canonical(&last, &mut seen_start, &mut tool_calls);
+        assert!(matches!(c.last(), Some(StreamChunk::Usage(u))
+            if u.prompt_tokens == 100 && u.cache_read_tokens == 80 && u.total_tokens == 105));
+    }
+
+    #[test]
+    fn response_format_maps_to_format() {
+        let schema = json!({ "type": "object", "properties": { "a": { "type": "string" } } });
+        let mut extra = Map::new();
+        extra.insert(
+            "response_format".into(),
+            json!({ "type": "json_schema", "json_schema": { "name": "x", "schema": schema } }),
+        );
+        let wire = request_to_ollama(&chat(vec![user("hi")], extra), None, true);
+        assert_eq!(wire["format"], schema);
+        assert!(wire.get("response_format").is_none());
+
+        let mut extra = Map::new();
+        extra.insert("response_format".into(), json!({ "type": "json_object" }));
+        let wire = request_to_ollama(&chat(vec![user("hi")], extra), None, true);
+        assert_eq!(wire["format"], "json");
+
+        // `text` means unconstrained: no `format`.
+        let mut extra = Map::new();
+        extra.insert("response_format".into(), json!({ "type": "text" }));
+        let wire = request_to_ollama(&chat(vec![user("hi")], extra), None, true);
+        assert!(wire.get("format").is_none());
+
+        // Responses dialect: flat `text.format`.
+        let mut extra = Map::new();
+        extra.insert(
+            "text".into(),
+            json!({ "format": { "type": "json_schema", "name": "x", "schema": schema } }),
+        );
+        let wire = request_to_ollama(&chat(vec![user("hi")], extra), None, true);
+        assert_eq!(wire["format"], schema);
+
+        // A native `format` from the consumer wins.
+        let mut extra = Map::new();
+        extra.insert("format".into(), json!("json"));
+        extra.insert(
+            "response_format".into(),
+            json!({ "type": "json_schema", "json_schema": { "schema": schema } }),
+        );
+        let wire = request_to_ollama(&chat(vec![user("hi")], extra), None, true);
+        assert_eq!(wire["format"], "json");
+    }
+
+    #[test]
+    fn top_level_sampling_knobs_move_into_options() {
+        let mut extra = Map::new();
+        extra.insert("seed".into(), json!(7));
+        extra.insert("frequency_penalty".into(), json!(0.5));
+        extra.insert("top_k".into(), json!(40));
+        extra.insert("presence_penalty".into(), Value::Null);
+        extra.insert("options".into(), json!({ "top_k": 10 }));
+        extra.insert("user".into(), json!("u-1"));
+        let wire = request_to_ollama(&chat(vec![user("hi")], extra), None, true);
+        assert_eq!(wire["options"]["seed"], 7);
+        assert_eq!(wire["options"]["frequency_penalty"], 0.5);
+        // An explicit `options.top_k` wins over the top-level one; nulls are not lifted.
+        assert_eq!(wire["options"]["top_k"], 10);
+        assert!(wire["options"].get("presence_penalty").is_none());
+        // Lifted keys are not duplicated at the top level; unrelated extras still pass through.
+        assert!(wire.get("seed").is_none());
+        assert!(wire.get("top_k").is_none());
+        assert_eq!(wire["user"], "u-1");
+    }
+
+    #[test]
+    fn remote_image_urls_are_detected_for_refusal() {
+        let img = |url: &str| Message {
+            role: Role::User,
+            content: vec![ContentPart::ImageUrl {
+                url: url.into(),
+                detail: None,
+            }],
+            tool_calls: vec![],
+            tool_call_id: None,
+            name: None,
+        };
+        assert!(has_remote_image(&chat(
+            vec![img("https://example.com/cat.png")],
+            Map::new()
+        )));
+        assert!(!has_remote_image(&chat(
+            vec![img("data:image/png;base64,iVBORw0KGgo=")],
+            Map::new()
+        )));
     }
 
     #[test]

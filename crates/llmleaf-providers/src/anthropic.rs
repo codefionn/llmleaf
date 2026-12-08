@@ -203,6 +203,7 @@ impl Provider for AnthropicProvider {
 
     async fn chat(&self, req: ChatRequest, cx: &ProviderCx) -> Result<ResponseStream, ModelError> {
         validate_compaction(&req)?;
+        validate_foreign_fields(&req)?;
         if req.has_input_audio() {
             return Err(ModelError::Unsupported(
                 "provider 'anthropic' does not support audio input in chat".into(),
@@ -253,6 +254,7 @@ impl Provider for AnthropicProvider {
     ) -> Result<BatchHandle, ModelError> {
         for item in &req.items {
             validate_compaction(&item.request)?;
+            validate_foreign_fields(&item.request)?;
         }
         if req.items.iter().any(|item| item.request.has_input_audio()) {
             return Err(ModelError::Unsupported(
@@ -350,7 +352,18 @@ fn request_to_anthropic(req: &ChatRequest, cache: Option<CacheTtl>) -> Value {
     let generation = claude_generation(&req.model);
     let limit = generation.and_then(output_limit);
     let thinking_style = ThinkingStyle::for_generation(generation);
-    let mut thinking_budget = req.thinking.map(crate::thinking::budget_tokens);
+    let reasoning = foreign_reasoning(&req.extra);
+    let thinking = req.thinking.or(reasoning.effort);
+    let tool_choice = tool_choice_for_model(req.tool_choice.as_ref(), &req.model, generation);
+    // Manual (budget) thinking rejects a forced tool choice with a 400. A forced call skips thinking
+    // on the models that accept both (the response opens with the tool call), so the forced call wins
+    // here too and the budget is left off.
+    let forced_tool = matches!(
+        tool_choice,
+        Some(ToolChoice::Required | ToolChoice::Named(_))
+    );
+    let thinking = thinking.filter(|_| !(forced_tool && thinking_style == ThinkingStyle::Budget));
+    let mut thinking_budget = thinking.map(crate::thinking::budget_tokens);
     let default_max = limit.map_or(FALLBACK_MAX_TOKENS, |l| l.min(DEFAULT_MAX_TOKENS));
     let effective_max = req.max_tokens.unwrap_or(default_max);
     let mut max_tokens = match thinking_budget {
@@ -385,19 +398,34 @@ fn request_to_anthropic(req: &ChatRequest, cache: Option<CacheTtl>) -> Value {
         obj.insert("system".into(), system_value);
     }
 
-    let mut messages: Vec<Value> = req
-        .messages
-        .iter()
-        .filter(|m| m.role != Role::System)
-        .map(|m| message_to_anthropic(m, generation.is_some()))
-        // A message left with no blocks (its only content was an unsigned thinking block) is
-        // invalid on its own, so it goes too.
-        .filter(|m| {
-            m["content"]
-                .as_array()
-                .is_none_or(|blocks| !blocks.is_empty())
-        })
-        .collect();
+    let mut messages: Vec<Value> = Vec::new();
+    let mut previous_was_tool = false;
+    for m in req.messages.iter().filter(|m| m.role != Role::System) {
+        let mut mapped = message_to_anthropic(m, generation.is_some());
+        let blocks = mapped["content"].as_array().map_or(0, Vec::len);
+        // A message left with no blocks (its only content was an unsigned thinking block or empty
+        // text) is invalid on its own, so it goes too.
+        if blocks == 0 {
+            continue;
+        }
+        // The chat dialects send one `tool` message per call. Anthropic wants the results of one
+        // assistant turn together in a single user message; split across several, the model learns
+        // to stop making parallel calls. So consecutive tool results share one user message.
+        let is_tool = m.role == Role::Tool;
+        if is_tool && previous_was_tool {
+            if let (Some(last), Some(new)) = (
+                messages
+                    .last_mut()
+                    .and_then(|l| l["content"].as_array_mut()),
+                mapped["content"].as_array_mut(),
+            ) {
+                last.append(new);
+                continue;
+            }
+        }
+        previous_was_tool = is_tool;
+        messages.push(mapped);
+    }
     // Cache the running conversation: with the breakpoint on the final content block, the whole message
     // prefix is a cache read on the next turn (the standard multi-turn caching pattern).
     if let Some(ttl) = cache {
@@ -406,12 +434,16 @@ fn request_to_anthropic(req: &ChatRequest, cache: Option<CacheTtl>) -> Value {
     obj.insert("messages".into(), json!(messages));
 
     // Anthropic rejects sampling params when extended thinking is enabled; omit them in that case.
-    if thinking_budget.is_none() {
+    // Newer models restrict them further ([`SamplingParams`]).
+    let sampling = SamplingParams::for_generation(generation);
+    if thinking_budget.is_none() && sampling != SamplingParams::Rejected {
         if let Some(v) = req.temperature {
             obj.insert("temperature".into(), json!(v));
         }
         if let Some(v) = req.top_p {
-            obj.insert("top_p".into(), json!(v));
+            if !(sampling == SamplingParams::OneOf && req.temperature.is_some()) {
+                obj.insert("top_p".into(), json!(v));
+            }
         }
     }
     if !req.stop.is_empty() {
@@ -441,7 +473,7 @@ fn request_to_anthropic(req: &ChatRequest, cache: Option<CacheTtl>) -> Value {
         }
         obj.insert("tools".into(), json!(tools));
     }
-    if let Some(tc) = &req.tool_choice {
+    if let Some(tc) = &tool_choice {
         obj.insert(
             "tool_choice".into(),
             match tc {
@@ -452,10 +484,26 @@ fn request_to_anthropic(req: &ChatRequest, cache: Option<CacheTtl>) -> Value {
             },
         );
     }
-    if let (Some(t), Some(budget)) = (req.thinking, thinking_budget) {
+    // The chat and Responses `parallel_tool_calls: false` is Anthropic's `disable_parallel_tool_use`,
+    // which rides on `tool_choice` (`auto` when the caller set none). `none` takes no such flag.
+    if req.extra.get("parallel_tool_calls") == Some(&Value::Bool(false)) && !req.tools.is_empty() {
+        let choice = obj
+            .entry("tool_choice")
+            .or_insert_with(|| json!({ "type": "auto" }));
+        if choice["type"] != "none" {
+            choice["disable_parallel_tool_use"] = json!(true);
+        }
+    }
+    if let (Some(t), Some(budget)) = (thinking, thinking_budget) {
         match thinking_style {
             ThinkingStyle::Adaptive { xhigh } => {
-                obj.insert("thinking".into(), json!({ "type": "adaptive" }));
+                let mut config = json!({ "type": "adaptive" });
+                // Responses `reasoning.summary` asks to see the reasoning. From Claude 4.7 on the
+                // thinking text is omitted unless `display` says otherwise.
+                if reasoning.summary {
+                    config["display"] = json!("summarized");
+                }
+                obj.insert("thinking".into(), config);
                 obj.insert(
                     "output_config".into(),
                     json!({ "effort": adaptive_effort(t, xhigh) }),
@@ -469,7 +517,10 @@ fn request_to_anthropic(req: &ChatRequest, cache: Option<CacheTtl>) -> Value {
             }
         }
     }
-    bind_thinking_blocks(&mut obj, req, generation);
+    bind_thinking_blocks(&mut obj, req, thinking, generation);
+    if let Some(metadata) = foreign_metadata(&req.extra) {
+        obj.insert("metadata".into(), metadata);
+    }
     if let Some(format) = structured_output_format(&req.extra) {
         let config = obj
             .entry("output_config")
@@ -480,9 +531,13 @@ fn request_to_anthropic(req: &ChatRequest, cache: Option<CacheTtl>) -> Value {
         }
     }
     for (k, v) in &req.extra {
-        // The other dialects' structured-output fields were mapped above. Anthropic rejects them
-        // verbatim (`text: Extra inputs are not permitted`).
-        if k == "text" || k == "response_format" {
+        // The other dialects' fields that were mapped above, or that ask for what Anthropic already
+        // does. Anthropic rejects them verbatim (`text: Extra inputs are not permitted`).
+        if foreign_field_handled(k, v) {
+            continue;
+        }
+        // Claude 4.7 and later take no sampling parameters at all (see [`SamplingParams`]).
+        if k == "top_k" && sampling == SamplingParams::Rejected {
             continue;
         }
         match (obj.get_mut(k), v) {
@@ -515,6 +570,7 @@ fn request_to_anthropic(req: &ChatRequest, cache: Option<CacheTtl>) -> Value {
 fn bind_thinking_blocks(
     obj: &mut Map<String, Value>,
     req: &ChatRequest,
+    thinking: Option<Thinking>,
     generation: Option<(u32, u32)>,
 ) {
     if req.extra.contains_key("thinking") {
@@ -535,16 +591,14 @@ fn bind_thinking_blocks(
         })
     };
     let on_by_default = generation.is_some_and(|g| g >= (5, 0));
-    if req.thinking.is_none() && !(on_by_default && replays_thinking()) {
+    if thinking.is_none() && !(on_by_default && replays_thinking()) {
         return;
     }
-    obj.insert(
-        "thinking".into(),
-        json!({
-            "type": "adaptive",
-            "block_binding": { "prefix_mismatch_behavior": "drop_block" },
-        }),
-    );
+    // Keep what the thinking mapping set (`display`), and add the binding.
+    let config = obj
+        .entry("thinking")
+        .or_insert_with(|| json!({ "type": "adaptive" }));
+    config["block_binding"] = json!({ "prefix_mismatch_behavior": "drop_block" });
 }
 
 /// Map another dialect's structured-output request onto Anthropic's `output_config.format`: the
@@ -563,6 +617,164 @@ fn structured_output_format(extra: &Map<String, Value>) -> Option<Value> {
     let mut schema = responses.or(chat)?.clone();
     relax_schema(&mut schema);
     Some(json!({ "type": "json_schema", "schema": schema }))
+}
+
+/// What a Responses `reasoning` object (or an off-ladder chat `reasoning_effort`) left in `extra`
+/// asks of Claude. The Responses compat layer folds `reasoning` into the canonical ladder only when
+/// `effort` is its sole key, so the shape clients such as Codex send, `{ effort, summary }`, arrives
+/// here whole.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ForeignReasoning {
+    effort: Option<Thinking>,
+    /// `summary` set to anything but `none`: the caller wants to see reasoning.
+    summary: bool,
+}
+
+/// An OpenAI effort word on the canonical ladder. `none` and unknown words map to nothing.
+fn openai_effort(word: &str) -> Option<Thinking> {
+    Some(match word {
+        "minimal" | "low" => Thinking::Low,
+        "medium" => Thinking::Med,
+        "high" => Thinking::High,
+        "xhigh" => Thinking::Highx,
+        "max" => Thinking::Max,
+        _ => return None,
+    })
+}
+
+fn foreign_reasoning(extra: &Map<String, Value>) -> ForeignReasoning {
+    let Some(reasoning) = extra.get("reasoning").and_then(Value::as_object) else {
+        return ForeignReasoning::default();
+    };
+    ForeignReasoning {
+        effort: reasoning
+            .get("effort")
+            .and_then(Value::as_str)
+            .and_then(openai_effort),
+        summary: reasoning
+            .get("summary")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s != "none"),
+    }
+}
+
+/// Refuse what the Messages API cannot do at all, before any request goes out, so the router can try
+/// another provider: `store: true` and `previous_response_id` need a Responses upstream that keeps
+/// response state, and `n > 1` asks for several choices where Anthropic returns one.
+fn validate_foreign_fields(req: &ChatRequest) -> Result<(), ModelError> {
+    if req.extra.get("store") == Some(&Value::Bool(true))
+        || req
+            .extra
+            .get("previous_response_id")
+            .is_some_and(|v| !v.is_null())
+    {
+        return Err(ModelError::Unsupported(
+            "provider 'anthropic' keeps no response state (store / previous_response_id)".into(),
+        ));
+    }
+    if req
+        .extra
+        .get("n")
+        .and_then(Value::as_u64)
+        .is_some_and(|n| n > 1)
+    {
+        return Err(ModelError::Unsupported(
+            "provider 'anthropic' returns one choice per request (n > 1)".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether an `extra` field from the OpenAI chat or Responses dialect is mapped elsewhere in
+/// [`request_to_anthropic`] or asks for what the Messages API already does. Such a field is left off
+/// the wire, because Anthropic rejects any field it doesn't define (`Extra inputs are not
+/// permitted`). Any other value of these fields rides through unchanged, and the upstream answers
+/// for it.
+///
+/// - `text`, `response_format`: mapped to `output_config.format` ([`structured_output_format`]).
+/// - `reasoning` with a known or absent effort, `reasoning_effort: "none"`: mapped to `thinking`
+///   ([`foreign_reasoning`]); `none` means no thinking was asked for.
+/// - `parallel_tool_calls`: `false` maps to `disable_parallel_tool_use`; `true` is the default.
+/// - `user`, `safety_identifier`, `metadata`: mapped to `metadata.user_id` ([`foreign_metadata`]).
+/// - `stream_options`: shapes the consumer's chat stream, which the gateway encodes itself.
+/// - `store: false`, `previous_response_id: null`: Anthropic keeps no response state.
+/// - `include: ["reasoning.encrypted_content"]`: signed thinking always comes back.
+/// - `n: 1`, `truncation: "disabled"`: the Messages behavior.
+/// - `prompt_cache_key`: a cache-routing hint; Anthropic caches by prefix (see [`prompt_cache`]).
+fn foreign_field_handled(key: &str, value: &Value) -> bool {
+    match key {
+        "text" | "response_format" | "stream_options" | "prompt_cache_key" | "metadata" => true,
+        "user" | "safety_identifier" => value.is_string(),
+        "parallel_tool_calls" => value.is_boolean(),
+        "store" => value == &Value::Bool(false),
+        "previous_response_id" => value.is_null(),
+        "include" => value.as_array().is_some_and(|items| {
+            items
+                .iter()
+                .all(|item| item.as_str() == Some("reasoning.encrypted_content"))
+        }),
+        "n" => value.as_u64() == Some(1),
+        "truncation" => value.as_str() == Some("disabled"),
+        "reasoning" => value.as_object().is_some_and(|r| {
+            r.get("effort")
+                .and_then(Value::as_str)
+                .is_none_or(|e| e == "none" || openai_effort(e).is_some())
+        }),
+        "reasoning_effort" => value.as_str() == Some("none"),
+        _ => false,
+    }
+}
+
+/// Anthropic's `metadata` has a single field, `user_id`. A caller's own `metadata.user_id` wins;
+/// otherwise the chat `user` or the Responses `safety_identifier` fills it, both being the same
+/// end-user identifier. Other `metadata` keys tag a stored OpenAI response and have no place here.
+fn foreign_metadata(extra: &Map<String, Value>) -> Option<Value> {
+    let user_id = extra
+        .get("metadata")
+        .and_then(|m| m.get("user_id"))
+        .filter(|v| v.is_string())
+        .or_else(|| extra.get("user").filter(|v| v.is_string()))
+        .or_else(|| extra.get("safety_identifier").filter(|v| v.is_string()))?;
+    Some(json!({ "user_id": user_id }))
+}
+
+/// Which sampling parameters a model takes. Claude 4.7 and later reject `temperature`, `top_p` and
+/// `top_k` with a 400; Claude 4.0 to 4.6 reject `temperature` and `top_p` together, so
+/// `temperature` is kept and `top_p` dropped. Older and non-Claude models take both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SamplingParams {
+    Any,
+    OneOf,
+    Rejected,
+}
+
+impl SamplingParams {
+    fn for_generation(generation: Option<(u32, u32)>) -> Self {
+        match generation {
+            Some(v) if v >= (4, 7) => Self::Rejected,
+            Some(v) if v >= (4, 0) => Self::OneOf,
+            _ => Self::Any,
+        }
+    }
+}
+
+/// The tool choice to send. Claude Fable 5.1 and later, Mythos 5.1 and later, Opus 5.5 and Sonnet
+/// 5.5 reject a forced choice (`any`, `tool`) with a 400 ("tool_choice: type \"tool\" and \"any\"
+/// are not supported for this model"), so there a forced choice becomes `auto`: the tools stay
+/// offered and the model decides. Claude Haiku 5.5, Opus 5 and earlier models accept forcing.
+fn tool_choice_for_model(
+    choice: Option<&ToolChoice>,
+    model: &str,
+    generation: Option<(u32, u32)>,
+) -> Option<ToolChoice> {
+    let rejects_forced =
+        generation.is_some_and(|g| g >= (5, 1)) && !model.contains("claude-haiku-");
+    match choice {
+        Some(ToolChoice::Required | ToolChoice::Named(_)) if rejects_forced => {
+            Some(ToolChoice::Auto)
+        }
+        other => other.cloned(),
+    }
 }
 
 /// JSON Schema keywords Anthropic's structured outputs reject with a 400.
@@ -748,6 +960,12 @@ fn message_to_anthropic(msg: &Message, signed_thinking_only: bool) -> Value {
                     }
                 ))
         })
+        // Anthropic rejects an empty text block (`text content blocks must be non-empty`), and chat
+        // clients send `content: ""` beside an assistant's tool calls. The block carries nothing.
+        .filter(|p| !matches!(p, ContentPart::Text { text } if text.is_empty()))
+        // A Gemini thought signature (a conversation that fell back from Gemini) would be rejected as
+        // a corrupt `redacted_thinking` block.
+        .filter(|p| !matches!(p, ContentPart::RedactedThinking { data } if crate::is_gemini_signature(data)))
         .map(|p| match p {
             ContentPart::Text { text } => json!({ "type": "text", "text": text }),
             // Anthropic's `url` source must be fetchable; a `data:` URL there fails the whole request,
@@ -1372,7 +1590,7 @@ fn anthropic_result_line(value: Value) -> Option<BatchResult> {
 fn map_stop_reason(reason: &str) -> FinishReason {
     match reason {
         "compaction" => FinishReason::Compaction,
-        "max_tokens" => FinishReason::Length,
+        "max_tokens" | "model_context_window_exceeded" => FinishReason::Length,
         "tool_use" => FinishReason::ToolCalls,
         "refusal" => FinishReason::ContentFilter,
         // "end_turn", "stop_sequence", and anything else are a normal stop.
@@ -1399,6 +1617,239 @@ mod tests {
             thinking: None,
             extra: Default::default(),
         }
+    }
+
+    fn tool_def(name: &str) -> ToolDef {
+        ToolDef {
+            name: name.into(),
+            description: None,
+            parameters: json!({ "type": "object" }),
+        }
+    }
+
+    fn extra(value: Value) -> Map<String, Value> {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn sampling_params_follow_the_model() {
+        let mut req = chat_req(vec![Message::text(Role::User, "hi")], vec![]);
+        req.temperature = Some(0.2);
+        req.top_p = Some(0.9);
+        req.extra = extra(json!({ "top_k": 40 }));
+
+        // Claude 4.7 and later reject all three.
+        for model in [
+            "claude-opus-4-7",
+            "claude-opus-5-5",
+            "claude-haiku-5-5",
+            "claude-sonnet-5",
+        ] {
+            req.model = model.into();
+            let wire = request_to_anthropic(&req, None);
+            assert!(wire.get("temperature").is_none(), "{model}");
+            assert!(wire.get("top_p").is_none(), "{model}");
+            assert!(wire.get("top_k").is_none(), "{model}");
+        }
+        // Claude 4.0 to 4.6 take one of temperature and top_p.
+        req.model = "claude-sonnet-4-6".into();
+        let wire = request_to_anthropic(&req, None);
+        assert_eq!(wire["temperature"], json!(0.2f32));
+        assert!(wire.get("top_p").is_none());
+        assert_eq!(wire["top_k"], 40);
+        req.temperature = None;
+        let wire = request_to_anthropic(&req, None);
+        assert_eq!(wire["top_p"], json!(0.9f32));
+        // Claude 3 naming and non-Claude models keep both.
+        req.temperature = Some(0.2);
+        req.model = "claude-3-5-haiku-latest".into();
+        let wire = request_to_anthropic(&req, None);
+        assert!(wire.get("temperature").is_some() && wire.get("top_p").is_some());
+    }
+
+    #[test]
+    fn forced_tool_choice_becomes_auto_where_rejected() {
+        let mut req = chat_req(vec![Message::text(Role::User, "hi")], vec![tool_def("f")]);
+        req.tool_choice = Some(ToolChoice::Named("f".into()));
+        for model in [
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-fable-5-2",
+            "claude-mythos-5-1",
+        ] {
+            req.model = model.into();
+            assert_eq!(
+                request_to_anthropic(&req, None)["tool_choice"],
+                json!({ "type": "auto" }),
+                "{model}"
+            );
+        }
+        for model in ["claude-opus-5", "claude-haiku-5-5", "claude-sonnet-4-6"] {
+            req.model = model.into();
+            assert_eq!(
+                request_to_anthropic(&req, None)["tool_choice"],
+                json!({ "type": "tool", "name": "f" }),
+                "{model}"
+            );
+        }
+    }
+
+    #[test]
+    fn forced_tool_choice_skips_budget_thinking() {
+        let mut req = chat_req(vec![Message::text(Role::User, "hi")], vec![tool_def("f")]);
+        req.model = "claude-haiku-4-5".into();
+        req.thinking = Some(Thinking::High);
+        req.tool_choice = Some(ToolChoice::Required);
+        let wire = request_to_anthropic(&req, None);
+        assert_eq!(wire["tool_choice"], json!({ "type": "any" }));
+        assert!(wire.get("thinking").is_none());
+        // Adaptive thinking accepts a forced choice, so it stays.
+        req.model = "claude-opus-4-8".into();
+        let wire = request_to_anthropic(&req, None);
+        assert_eq!(wire["thinking"]["type"], "adaptive");
+    }
+
+    #[test]
+    fn openai_dialect_fields_map_or_drop() {
+        let mut req = chat_req(vec![Message::text(Role::User, "hi")], vec![tool_def("f")]);
+        req.model = "claude-opus-5-5".into();
+        req.extra = extra(json!({
+            "stream_options": { "include_usage": true },
+            "store": false,
+            "include": ["reasoning.encrypted_content"],
+            "prompt_cache_key": "conv-1",
+            "parallel_tool_calls": false,
+            "user": "user-42",
+            "n": 1,
+            "reasoning": { "effort": "high", "summary": "auto" },
+            "metadata": { "trace": "x" },
+            "seed": 7,
+        }));
+        let wire = request_to_anthropic(&req, None);
+        for gone in [
+            "stream_options",
+            "store",
+            "include",
+            "prompt_cache_key",
+            "parallel_tool_calls",
+            "user",
+            "n",
+            "reasoning",
+        ] {
+            assert!(wire.get(gone).is_none(), "{gone}");
+        }
+        assert_eq!(wire["metadata"], json!({ "user_id": "user-42" }));
+        assert_eq!(
+            wire["tool_choice"],
+            json!({ "type": "auto", "disable_parallel_tool_use": true })
+        );
+        assert_eq!(wire["thinking"]["type"], "adaptive");
+        assert_eq!(wire["thinking"]["display"], "summarized");
+        assert_eq!(
+            wire["thinking"]["block_binding"],
+            json!({ "prefix_mismatch_behavior": "drop_block" })
+        );
+        assert_eq!(wire["output_config"]["effort"], "high");
+        // No Anthropic meaning and no no-op value: the upstream answers for it.
+        assert_eq!(wire["seed"], 7);
+        assert!(validate_foreign_fields(&req).is_ok());
+    }
+
+    #[test]
+    fn response_state_is_refused_before_sending() {
+        let mut req = chat_req(vec![Message::text(Role::User, "hi")], vec![]);
+        req.extra = extra(json!({ "store": true }));
+        assert!(matches!(
+            validate_foreign_fields(&req),
+            Err(ModelError::Unsupported(_))
+        ));
+        req.extra = extra(json!({ "previous_response_id": "resp_1" }));
+        assert!(matches!(
+            validate_foreign_fields(&req),
+            Err(ModelError::Unsupported(_))
+        ));
+        req.extra = extra(json!({ "n": 2 }));
+        assert!(matches!(
+            validate_foreign_fields(&req),
+            Err(ModelError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn parallel_tool_results_share_one_user_message() {
+        let mut assistant = Message::text(Role::Assistant, "");
+        assistant.tool_calls = vec![
+            llmleaf_model::ToolCall {
+                id: "a".into(),
+                name: "f".into(),
+                arguments: "{}".into(),
+            },
+            llmleaf_model::ToolCall {
+                id: "b".into(),
+                name: "f".into(),
+                arguments: "{}".into(),
+            },
+        ];
+        let tool = |id: &str| Message {
+            tool_call_id: Some(id.into()),
+            ..Message::text(Role::Tool, "ok")
+        };
+        let req = chat_req(
+            vec![
+                Message::text(Role::User, "go"),
+                assistant,
+                tool("a"),
+                tool("b"),
+                Message::text(Role::User, "next"),
+            ],
+            vec![tool_def("f")],
+        );
+        let wire = request_to_anthropic(&req, None);
+        let messages = wire["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 4);
+        // The empty text beside the tool calls is not sent.
+        let blocks = messages[1]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert!(blocks.iter().all(|b| b["type"] == "tool_use"));
+        let results = messages[2]["content"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0]["tool_use_id"], "a");
+        assert_eq!(results[1]["tool_use_id"], "b");
+        assert_eq!(messages[3]["content"][0]["text"], "next");
+    }
+
+    #[test]
+    fn gemini_signatures_are_not_replayed_to_claude() {
+        let mut assistant = Message::text(Role::Assistant, "done");
+        assistant.content.insert(
+            0,
+            ContentPart::RedactedThinking {
+                data: format!("{}part:abc", crate::GEMINI_SIGNATURE_TAG),
+            },
+        );
+        assistant.content.insert(
+            0,
+            ContentPart::RedactedThinking {
+                data: "claude-enc".into(),
+            },
+        );
+        let req = chat_req(vec![Message::text(Role::User, "hi"), assistant], vec![]);
+        let wire = request_to_anthropic(&req, None);
+        let blocks = wire["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(
+            blocks[0],
+            json!({ "type": "redacted_thinking", "data": "claude-enc" })
+        );
+        assert_eq!(blocks[1]["text"], "done");
+    }
+
+    #[test]
+    fn context_window_stop_is_a_length_finish() {
+        assert_eq!(
+            map_stop_reason("model_context_window_exceeded"),
+            FinishReason::Length
+        );
     }
 
     fn cache_setting(value: Value) -> ProviderCx {

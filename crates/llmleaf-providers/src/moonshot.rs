@@ -40,12 +40,22 @@
 //! rewrite applies to a `response_format.json_schema.schema` riding in `extra`, which the upstream
 //! validates the same way. Chat and batch lines both pass through it.
 //!
+//! Reasoning has two Moonshot spellings, and the upstream refuses both at once (HTTP 400 `cannot
+//! specify both 'thinking' and 'reasoning_effort'`): the native `thinking: {type, keep}` object
+//! (Kimi K2.5/K2.6/K2.7) and top-level `reasoning_effort` (Kimi K3: `low | high | max`). The shared
+//! wire sends the canonical effort as `reasoning_effort`, so a request whose caller also sent the
+//! native `thinking` object keeps the caller's explicit spelling and the canonical effort yields
+//! ([`prefer_native_thinking`], a documented dialect mapping). Prior reasoning goes back as each
+//! assistant turn's `reasoning_content`, which thinking models require on tool-call turns; the
+//! brand row opts into that replay ([`crate::Brand::replay_reasoning_content`]).
+//!
 //! Beyond schemas, Moonshot's catalog is chat + files only — no embeddings, TTS, or STT endpoints —
 //! so those modalities return `Unsupported` (routing falls past without a health penalty) instead of
 //! delegating into an upstream 404 that would read as a provider failure. Known upstream limits this
 //! provider deliberately does NOT paper over (an honest upstream 400 beats a silent behavior
-//! change): `tool_choice: "required"`/named-function forcing is not served, temperature caps at 1.0,
-//! and `n > 1` needs a non-zero temperature.
+//! change): `temperature` is `0..=1` (thinking mode ignores sampling knobs), tool names must match
+//! `^[a-zA-Z_][a-zA-Z0-9-_]{2,63}$`, and `tool_choice: "required"`/named forcing, documented for the
+//! API as a whole, is still refused by some models (reported for K2.6 and K2.7 Code).
 //!
 //! Model discovery remains live: `/models` supplies `context_length` plus explicit image-input,
 //! video-input, and reasoning flags. [`MoonshotProvider::models`] lifts those flags into canonical
@@ -88,6 +98,19 @@ impl MoonshotProvider {
         let inner = OpenAiCompatProvider::for_kind(kind, transports)?;
         Some(MoonshotProvider { inner })
     }
+}
+
+/// Moonshot answers HTTP 400 `cannot specify both 'thinking' and 'reasoning_effort'` when a request
+/// carries its native `thinking` object and the generic effort together. A caller who sent
+/// `thinking` (riding in `extra`) chose Moonshot's own spelling explicitly, so the canonical effort,
+/// which the shared wire would add as `reasoning_effort`, yields to it. Returns whether it changed
+/// anything.
+fn prefer_native_thinking(req: &mut ChatRequest) -> bool {
+    if req.thinking.is_some() && req.extra.contains_key("thinking") {
+        req.thinking = None;
+        return true;
+    }
+    false
 }
 
 /// Rewrite every tool's parameter schema into the flavored subset, in place.
@@ -507,6 +530,7 @@ impl Provider for MoonshotProvider {
         cx: &ProviderCx,
     ) -> Result<ResponseStream, ModelError> {
         flavor_tools(&mut req.tools);
+        prefer_native_thinking(&mut req);
         // A structured-output schema riding in `extra` hits the same upstream validator.
         if let Some(schema) = req
             .extra
@@ -526,6 +550,7 @@ impl Provider for MoonshotProvider {
     ) -> Result<BatchHandle, ModelError> {
         for item in &mut req.items {
             flavor_tools(&mut item.request.tools);
+            prefer_native_thinking(&mut item.request);
         }
         self.inner.batch_create(req, cx).await
     }
@@ -1101,5 +1126,74 @@ mod tests {
         for kind in ["openai", "minimax", "anthropic", "nonsense"] {
             assert!(MoonshotProvider::for_kind(kind, &t).is_none());
         }
+    }
+
+    /// Run one chat through the provider against a canned SSE reply; return the posted JSON body.
+    async fn posted_chat_body(req: ChatRequest) -> Value {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let sse = concat!(
+            "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let transports = http_transports(capturing_transport(captured.clone(), move |_| {
+            FakeResponse::ok_bytes("text/event-stream", sse)
+        }));
+        let provider = MoonshotProvider::for_kind("moonshot", &transports).unwrap();
+        let stream = provider
+            .chat(req, &cx())
+            .await
+            .expect("chat returns a stream");
+        collect(stream).await.expect("stream collects cleanly");
+        let reqs = captured.lock().unwrap();
+        let HttpBody::Json(body) = &reqs[0].body else {
+            panic!("chat posts JSON");
+        };
+        body.clone()
+    }
+
+    #[tokio::test]
+    async fn native_thinking_wins_over_the_canonical_effort() {
+        // Moonshot 400s on "cannot specify both 'thinking' and 'reasoning_effort'".
+        let mut req = chat_with_tools(vec![]);
+        req.model = "kimi-k2.6".into();
+        req.thinking = Some(llmleaf_model::Thinking::High);
+        req.extra
+            .insert("thinking".into(), json!({ "type": "disabled" }));
+        let body = posted_chat_body(req).await;
+        assert_eq!(body["thinking"], json!({ "type": "disabled" }));
+        assert!(body.get("reasoning_effort").is_none());
+
+        // Without the native object the canonical effort still goes out.
+        let mut req = chat_with_tools(vec![]);
+        req.thinking = Some(llmleaf_model::Thinking::Low);
+        let body = posted_chat_body(req).await;
+        assert!(body.get("reasoning_effort").is_some());
+        assert!(body.get("thinking").is_none());
+    }
+
+    #[tokio::test]
+    async fn tool_call_turns_replay_reasoning_content() {
+        // Kimi thinking models 400 on "thinking is enabled but reasoning_content is missing in
+        // assistant tool call message at index N".
+        let mut assistant = Message::text(Role::Assistant, "");
+        assistant.content = vec![llmleaf_model::ContentPart::Thinking {
+            thinking: "check the weather".into(),
+            signature: None,
+        }];
+        assistant.tool_calls = vec![llmleaf_model::ToolCall {
+            id: "call_1".into(),
+            name: "get_weather".into(),
+            arguments: "{}".into(),
+        }];
+        let mut tool = Message::text(Role::Tool, "{\"t\":20}");
+        tool.tool_call_id = Some("call_1".into());
+        let mut req = chat_with_tools(vec![]);
+        req.model = "kimi-k2.6".into();
+        req.messages = vec![Message::text(Role::User, "weather?"), assistant, tool];
+        let body = posted_chat_body(req).await;
+        assert_eq!(
+            body["messages"][1]["reasoning_content"],
+            "check the weather"
+        );
     }
 }

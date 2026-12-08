@@ -1,16 +1,33 @@
 //! Cohere Chat API v2 provider.
 //!
 //! Close to OpenAI in spirit but distinct in detail: endpoint `/v2/chat`, nucleus sampling is `p`
-//! (not `top_p`), the assistant reply is `message.content` (a list of typed blocks), finish reasons
-//! use Cohere's vocabulary, and usage is nested under the top-level `meta.tokens` object (there is no
-//! `usage` object in v2). Mapped here.
+//! (not `top_p`), the assistant reply is `message.content` (a list of typed `text`/`thinking`
+//! blocks), finish reasons use Cohere's vocabulary, and usage is the top-level `usage` object
+//! (`tokens`, `billed_units`, `cached_tokens`) on the collected response and on the stream's
+//! `message-end` delta. Mapped here. Reference: the OpenAPI spec Cohere generates its docs and SDKs
+//! from (<https://github.com/cohere-ai/cohere-developer-experience/blob/main/cohere-openapi.yaml>).
+//!
+//! Cohere v2 is strict where OpenAI is lenient, and three of its rules shape the mappings below:
+//!
+//!   - An unknown top-level field is HTTP 422 (`unknown field: parameter 'x' is not a valid field`),
+//!     so the other dialects' request knobs cannot ride through verbatim the way they do on
+//!     OpenAI-wire brands. [`extra_to_cohere`] maps each one that has a Cohere meaning
+//!     (`response_format`, Responses `text.format` and `reasoning`, `reasoning_effort: "none"`),
+//!     drops the ones whose intent Cohere's wire already meets (`stream_options`, `store: false`,
+//!     `n: 1`, …), and forwards everything else, Cohere's own fields included.
+//!   - An assistant turn with `tool_calls` may not carry text content (HTTP 400 `messages with
+//!     non-empty 'tool_calls' cannot contain content items of type 'text'`). Cohere puts that text in
+//!     `tool_plan`, so canonical assistant text beside tool calls maps to `tool_plan`, and a
+//!     response's `tool_plan` maps back to assistant text: the pair round-trips.
+//!   - User images are `image_url` content blocks (a web URL or a base64 data URI).
 
 use async_trait::async_trait;
 use futures::stream;
 use llmleaf_model::{
-    ChatRequest, Embedding, EmbeddingRequest, EmbeddingResponse, FinishReason, Message, Modality,
-    ModelError, ModelInfo, RerankDocument, RerankRequest, RerankResponse, RerankResult,
-    ResponseStream, Role, StreamChunk, ToolCallDelta, ToolChoice, Usage,
+    ChatRequest, ContentPart, Embedding, EmbeddingRequest, EmbeddingResponse, FinishReason,
+    Message, Modality, ModelError, ModelInfo, RerankDocument, RerankRequest, RerankResponse,
+    RerankResult, ResponseStream, Role, StreamChunk, Thinking, ToolCallDelta, ToolChoice, ToolDef,
+    Usage,
 };
 use llmleaf_provider::{Provider, ProviderCx};
 use serde_json::{json, Map, Value};
@@ -128,8 +145,9 @@ impl Provider for CohereProvider {
             .unwrap_or(DEFAULT_ENDPOINT)
             .trim_end_matches('/');
         let url = format!("{endpoint}/v2/embed");
-        // `input_type` is mandatory for Cohere v3 embed models — hence the default; an operator can
-        // override it per instance (`search_query` for queries, `classification`, `clustering`, …).
+        // `input_type` is mandatory for Cohere v3+ embed models, hence the default. An operator can
+        // set it per instance (`search_query` for queries, `classification`, `clustering`, …), and a
+        // request's own `input_type` wins over both.
         let input_type = cx.setting_str("input_type").unwrap_or("search_document");
         let body = embedding_request_to_cohere(&req, input_type);
 
@@ -256,16 +274,26 @@ fn cohere_to_rerank(value: Value, model: &str) -> RerankResponse {
     }
 }
 
-fn embedding_request_to_cohere(req: &EmbeddingRequest, input_type: &str) -> Value {
+/// Canonical embedding request → Cohere `/v2/embed` JSON. `dimensions` is Cohere's
+/// `output_dimension` (embed-v4 and later). `input_type` is required: a caller's own (Cohere's
+/// vocabulary, e.g. `search_query` for a query) wins over the instance default. OpenAI's `user` tag
+/// has no Cohere field, and Cohere answers 422 for unknown ones, so it is not forwarded.
+fn embedding_request_to_cohere(req: &EmbeddingRequest, default_input_type: &str) -> Value {
     let mut obj = Map::new();
     obj.insert("model".into(), json!(req.model));
     obj.insert("texts".into(), json!(req.input));
-    obj.insert("input_type".into(), json!(input_type));
     // The canonical vector is `f32`; ask for the float wire encoding explicitly (v2 can return several).
     obj.insert("embedding_types".into(), json!(["float"]));
-    for (k, v) in &req.extra {
-        obj.entry(k.clone()).or_insert_with(|| v.clone());
+    if let Some(d) = req.dimensions {
+        obj.insert("output_dimension".into(), json!(d));
     }
+    for (k, v) in &req.extra {
+        if k != "user" {
+            obj.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+    }
+    obj.entry("input_type")
+        .or_insert_with(|| json!(default_input_type));
     Value::Object(obj)
 }
 
@@ -386,35 +414,159 @@ fn request_to_cohere(req: &ChatRequest) -> Value {
         obj.insert("stop_sequences".into(), json!(req.stop));
     }
     if !req.tools.is_empty() {
-        let tools: Vec<Value> = req
-            .tools
-            .iter()
-            .map(|t| {
-                json!({
-                    "type": "function",
-                    "function": {
-                        "name": t.name,
-                        "description": t.description,
-                        "parameters": t.parameters,
-                    }
-                })
-            })
-            .collect();
-        obj.insert("tools".into(), json!(tools));
+        let tools: Vec<Value> = req.tools.iter().map(tool_to_cohere).collect();
+        obj.insert("tools".into(), Value::Array(tools));
     }
     if let Some(choice) = req.tool_choice.as_ref().and_then(tool_choice_to_cohere) {
         obj.insert("tool_choice".into(), choice);
     }
     if let Some(t) = req.thinking {
-        obj.insert(
-            "thinking".into(),
-            json!({ "type": "enabled", "token_budget": crate::thinking::budget_tokens(t) }),
-        );
+        obj.insert("thinking".into(), thinking_to_cohere(Some(t)));
     }
-    for (k, v) in &req.extra {
-        obj.entry(k.clone()).or_insert_with(|| v.clone());
-    }
+    extra_to_cohere(&req.extra, &mut obj);
     Value::Object(obj)
+}
+
+/// Cohere's `thinking` object for a canonical effort: a token budget, or `disabled` for `None`
+/// (the "no reasoning" effort other dialects spell `none`).
+fn thinking_to_cohere(t: Option<Thinking>) -> Value {
+    match t {
+        Some(t) => json!({ "type": "enabled", "token_budget": crate::thinking::budget_tokens(t) }),
+        None => json!({ "type": "disabled" }),
+    }
+}
+
+/// An OpenAI-style effort word → `Some(level)` (`None` inside meaning "reasoning off"), or `None`
+/// for a word outside the vocabulary. The same words the chat and Responses surfaces accept.
+fn effort_word(word: &str) -> Option<Option<Thinking>> {
+    Some(match word {
+        "none" => None,
+        "minimal" | "low" => Some(Thinking::Low),
+        "medium" | "med" => Some(Thinking::Med),
+        "high" => Some(Thinking::High),
+        "xhigh" | "highx" => Some(Thinking::Highx),
+        "max" => Some(Thinking::Max),
+        _ => return None,
+    })
+}
+
+/// Map the consumer's unmodeled fields onto Cohere's wire. Cohere v2 answers HTTP 422 for any
+/// top-level field it does not define (`unknown field: parameter 'x' is not a valid field`), so
+/// forwarding another dialect's knobs verbatim fails the whole request. Each arm below is a
+/// documented dialect mapping (principle 7). Anything not named here, Cohere's own fields
+/// (`documents`, `citation_options`, `safety_mode`, `k`, `seed`, `strict_tools`, `priority`, …)
+/// as well as asks Cohere cannot serve, is forwarded as sent, so Cohere either honors it or says
+/// why not. A canonical field already on the wire wins over an `extra` of the same name.
+fn extra_to_cohere(extra: &Map<String, Value>, obj: &mut Map<String, Value>) {
+    for (k, v) in extra {
+        match k.as_str() {
+            // Already met by Cohere's wire: usage always arrives on `message-end`, nothing is
+            // stored server-side, and one candidate is the only mode.
+            "stream_options" => {}
+            "store" if v == &Value::Bool(false) => {}
+            "n" if v.as_u64() == Some(1) => {}
+            // Caller tags and cache-routing hints. Cohere has no such fields and they never change
+            // the output.
+            "user"
+            | "safety_identifier"
+            | "metadata"
+            | "prompt_cache_key"
+            | "prompt_cache_retention" => {}
+            // Cohere has no switch for parallel calls; it may emit several per turn either way, and
+            // every dialect already carries a turn's calls as a list.
+            "parallel_tool_calls" => {}
+            // Codex asks for encrypted reasoning to replay later. Cohere returns none, so the
+            // response honestly carries none.
+            "include" if is_encrypted_reasoning_only(v) => {}
+            "response_format" => {
+                obj.entry("response_format")
+                    .or_insert_with(|| response_format_to_cohere(v));
+            }
+            // Responses `text`: `format` is structured output; `verbosity` has no Cohere counterpart.
+            "text" => {
+                if let Some(format) = v.get("format").and_then(text_format_to_cohere) {
+                    obj.entry("response_format").or_insert(format);
+                }
+            }
+            // Responses `reasoning` (left in `extra` when it carries a `summary`) and an off-ladder
+            // `reasoning_effort` such as `none`. The effort becomes Cohere's `thinking`; a summary
+            // request needs nothing, since Cohere returns the full thinking text.
+            "reasoning" | "reasoning_effort" => {
+                let word = if k == "reasoning" {
+                    v.get("effort").and_then(Value::as_str)
+                } else {
+                    v.as_str()
+                };
+                match word.and_then(effort_word) {
+                    Some(level) => {
+                        obj.entry("thinking")
+                            .or_insert_with(|| thinking_to_cohere(level));
+                    }
+                    // A summary-only `reasoning` object asks for nothing Cohere lacks.
+                    None if k == "reasoning" && word.is_none() => {}
+                    None => {
+                        obj.entry(k.clone()).or_insert_with(|| v.clone());
+                    }
+                }
+            }
+            _ => {
+                obj.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+    }
+}
+
+/// Whether an `include` list asks only for `reasoning.encrypted_content` (what Codex sends).
+fn is_encrypted_reasoning_only(v: &Value) -> bool {
+    v.as_array().is_some_and(|items| {
+        items
+            .iter()
+            .all(|i| i.as_str() == Some("reasoning.encrypted_content"))
+    })
+}
+
+/// Chat-completions `response_format` → Cohere's. Cohere spells JSON-schema output as
+/// `{"type": "json_object", "json_schema": <schema>}`; OpenAI's `json_schema` type is not in its
+/// enum. `text` and `json_object` (with or without Cohere's own `json_schema`) pass through.
+fn response_format_to_cohere(v: &Value) -> Value {
+    if v.get("type").and_then(Value::as_str) != Some("json_schema") {
+        return v.clone();
+    }
+    match v.pointer("/json_schema/schema") {
+        Some(schema) => json!({ "type": "json_object", "json_schema": schema }),
+        None => json!({ "type": "json_object" }),
+    }
+}
+
+/// Responses `text.format` (flat: `{"type": "json_schema", "name", "schema", "strict"}`) → Cohere's
+/// `response_format`. `None` for plain text, which is Cohere's default.
+fn text_format_to_cohere(format: &Value) -> Option<Value> {
+    match format.get("type").and_then(Value::as_str)? {
+        "json_schema" => Some(match format.get("schema") {
+            Some(schema) => json!({ "type": "json_object", "json_schema": schema }),
+            None => json!({ "type": "json_object" }),
+        }),
+        "json_object" => Some(json!({ "type": "json_object" })),
+        _ => None,
+    }
+}
+
+/// One canonical tool → Cohere's `{type: "function", function: {…}}`. Cohere requires
+/// `parameters`; a tool declared without any (legal in OpenAI) takes the empty object schema, which
+/// means the same thing. An absent description stays absent rather than going out as `null`.
+fn tool_to_cohere(t: &ToolDef) -> Value {
+    let mut function = Map::new();
+    function.insert("name".into(), json!(t.name));
+    if let Some(desc) = &t.description {
+        function.insert("description".into(), json!(desc));
+    }
+    let parameters = if t.parameters.is_null() {
+        json!({ "type": "object", "properties": {} })
+    } else {
+        t.parameters.clone()
+    };
+    function.insert("parameters".into(), parameters);
+    json!({ "type": "function", "function": Value::Object(function) })
 }
 
 fn message_to_cohere(msg: &Message) -> Value {
@@ -440,13 +592,14 @@ fn message_to_cohere(msg: &Message) -> Value {
         return Value::Object(obj);
     }
 
-    // Cohere accepts a plain string for content; use it for the common single-text case.
     let text = msg.text_content();
-    if !text.is_empty() {
-        obj.insert("content".into(), json!(text));
-    }
-
     if !msg.tool_calls.is_empty() {
+        // Cohere rejects text content beside tool calls (HTTP 400 "messages with non-empty
+        // 'tool_calls' cannot contain content items of type 'text'") and carries that text as the
+        // turn's `tool_plan`, the field its own responses return it in.
+        if !text.is_empty() {
+            obj.insert("tool_plan".into(), json!(text));
+        }
         let calls: Vec<Value> = msg
             .tool_calls
             .iter()
@@ -459,8 +612,44 @@ fn message_to_cohere(msg: &Message) -> Value {
             })
             .collect();
         obj.insert("tool_calls".into(), json!(calls));
+        return Value::Object(obj);
+    }
+
+    let has_image = msg
+        .content
+        .iter()
+        .any(|p| matches!(p, ContentPart::ImageUrl { .. }));
+    if msg.role == Role::User && has_image {
+        // Images ride as `image_url` blocks (web URL or base64 data URI), in order with the text.
+        obj.insert("content".into(), user_blocks(msg));
+    } else if !text.is_empty() {
+        // Cohere accepts a plain string for content; use it for the common text-only case.
+        obj.insert("content".into(), json!(text));
     }
     Value::Object(obj)
+}
+
+/// A user turn's text and images as Cohere content blocks, in their original order.
+fn user_blocks(msg: &Message) -> Value {
+    let blocks: Vec<Value> = msg
+        .content
+        .iter()
+        .filter_map(|part| match part {
+            ContentPart::Text { text } => Some(json!({ "type": "text", "text": text })),
+            ContentPart::ImageUrl { url, detail } => {
+                let mut image_url = Map::new();
+                image_url.insert("url".into(), json!(url));
+                if let Some(detail) = detail {
+                    image_url.insert("detail".into(), json!(detail));
+                }
+                Some(json!({ "type": "image_url", "image_url": Value::Object(image_url) }))
+            }
+            // Audio is refused before mapping; reasoning and compaction parts never sit on a
+            // user turn.
+            _ => None,
+        })
+        .collect();
+    Value::Array(blocks)
 }
 
 /// Cohere v2 supports `tool_choice: REQUIRED | NONE`. Auto is the default (omit); a forced named tool
@@ -486,20 +675,28 @@ fn cohere_to_chunks(value: Value, fallback_model: &str) -> Vec<StreamChunk> {
 
     let message = value.get("message");
 
+    // Content blocks in order: `thinking` (reasoning models) becomes canonical thinking, `text` the
+    // answer.
     if let Some(blocks) = message
         .and_then(|m| m.get("content"))
         .and_then(Value::as_array)
     {
         for block in blocks {
-            if let Some(text) = block.get("text").and_then(Value::as_str) {
-                if !text.is_empty() {
-                    chunks.push(StreamChunk::Content {
-                        index: 0,
-                        delta: text.to_string(),
-                    });
-                }
-            }
+            push_content_block(block, &mut chunks);
         }
+    }
+    // A tool-call turn's text is its `tool_plan` (Cohere allows no text content beside tool calls);
+    // it is the assistant's text for that turn, so it maps to content, and back to `tool_plan` on
+    // replay ([`message_to_cohere`]).
+    if let Some(plan) = message
+        .and_then(|m| m.get("tool_plan"))
+        .and_then(Value::as_str)
+        .filter(|plan| !plan.is_empty())
+    {
+        chunks.push(StreamChunk::Content {
+            index: 0,
+            delta: plan.to_string(),
+        });
     }
 
     if let Some(tool_calls) = message
@@ -533,24 +730,14 @@ fn cohere_to_chunks(value: Value, fallback_model: &str) -> Vec<StreamChunk> {
         .unwrap_or(FinishReason::Stop);
     chunks.push(StreamChunk::Finish { index: 0, reason });
 
-    // Cohere v2 reports usage under the top-level `meta.tokens` object (true counts), not `usage`.
-    if let Some(tokens) = value.get("meta").and_then(|m| m.get("tokens")) {
-        let prompt = tokens
-            .get("input_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let completion = tokens
-            .get("output_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        chunks.push(StreamChunk::Usage(Usage {
-            prompt_tokens: prompt,
-            completion_tokens: completion,
-            total_tokens: prompt + completion,
-            cost_usd: None,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
-        }));
+    // v2 reports usage in the top-level `usage` object. `meta` is the older home of the same
+    // counters and stays a fallback.
+    if let Some(usage) = value
+        .get("usage")
+        .or_else(|| value.get("meta"))
+        .and_then(cohere_usage)
+    {
+        chunks.push(StreamChunk::Usage(usage));
     }
 
     chunks
@@ -590,20 +777,29 @@ fn cohere_event_to_chunks(
                 model: state.model.clone(),
             });
         }
-        Some("content-delta") => {
-            if let Some(text) = event
+        // `content-start` opens a block and may already carry its first fragment.
+        Some("content-start" | "content-delta") => {
+            if let Some(content) = event
                 .get("delta")
                 .and_then(|delta| delta.get("message"))
                 .and_then(|message| message.get("content"))
-                .and_then(|content| content.get("text"))
-                .and_then(Value::as_str)
             {
-                if !text.is_empty() {
-                    chunks.push(StreamChunk::Content {
-                        index: 0,
-                        delta: text.to_string(),
-                    });
-                }
+                push_content_block(content, &mut chunks);
+            }
+        }
+        // The text of a tool-call turn (see [`cohere_to_chunks`]).
+        Some("tool-plan-delta") => {
+            if let Some(plan) = event
+                .get("delta")
+                .and_then(|delta| delta.get("message"))
+                .and_then(|message| message.get("tool_plan"))
+                .and_then(Value::as_str)
+                .filter(|plan| !plan.is_empty())
+            {
+                chunks.push(StreamChunk::Content {
+                    index: 0,
+                    delta: plan.to_string(),
+                });
             }
         }
         Some("tool-call-start") => {
@@ -661,17 +857,8 @@ fn cohere_event_to_chunks(
                 .map(map_finish_reason)
                 .unwrap_or(FinishReason::Stop);
             chunks.push(StreamChunk::Finish { index: 0, reason });
-            if let Some(tokens) = delta.get("usage").and_then(|usage| usage.get("tokens")) {
-                let prompt = cohere_token_count(tokens.get("input_tokens"));
-                let completion = cohere_token_count(tokens.get("output_tokens"));
-                chunks.push(StreamChunk::Usage(Usage {
-                    prompt_tokens: prompt,
-                    completion_tokens: completion,
-                    total_tokens: prompt + completion,
-                    cost_usd: None,
-                    cache_read_tokens: 0,
-                    cache_creation_tokens: 0,
-                }));
+            if let Some(usage) = delta.get("usage").and_then(cohere_usage) {
+                chunks.push(StreamChunk::Usage(usage));
             }
         }
         Some("error") => {
@@ -686,10 +873,52 @@ fn cohere_event_to_chunks(
                 message,
             });
         }
-        // Block boundaries, citations, tool plans, and future additive events carry no canonical data.
+        // Block boundaries, citations, and future additive events carry no canonical data.
         _ => {}
     }
     Ok(chunks)
+}
+
+/// One content block (or block fragment): `thinking` text → canonical thinking, `text` → content.
+/// Shared by the collected response and the stream, whose deltas carry the same two fields.
+fn push_content_block(block: &Value, chunks: &mut Vec<StreamChunk>) {
+    if let Some(thinking) = block
+        .get("thinking")
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())
+    {
+        chunks.push(StreamChunk::Thinking {
+            index: 0,
+            delta: thinking.to_string(),
+        });
+    }
+    if let Some(text) = block
+        .get("text")
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())
+    {
+        chunks.push(StreamChunk::Content {
+            index: 0,
+            delta: text.to_string(),
+        });
+    }
+}
+
+/// Cohere's `usage` object → canonical usage. `tokens` holds the true counts and is relayed
+/// (`billed_units` is the fallback); `cached_tokens`, the prompt tokens served from Cohere's cache, is
+/// the cache-read counter. `None` when neither count object is present.
+fn cohere_usage(usage: &Value) -> Option<Usage> {
+    let tokens = usage.get("tokens").or_else(|| usage.get("billed_units"))?;
+    let prompt = cohere_token_count(tokens.get("input_tokens"));
+    let completion = cohere_token_count(tokens.get("output_tokens"));
+    Some(Usage {
+        prompt_tokens: prompt,
+        completion_tokens: completion,
+        total_tokens: prompt + completion,
+        cost_usd: None,
+        cache_read_tokens: cohere_token_count(usage.get("cached_tokens")),
+        cache_creation_tokens: 0,
+    })
 }
 
 fn cohere_token_count(value: Option<&Value>) -> u64 {
@@ -901,5 +1130,252 @@ mod tests {
         assert!(out.results[0].document.is_none());
         // Search units are relayed into the billed total (no token counts for rerank).
         assert_eq!(out.usage.total_tokens, 1);
+    }
+
+    fn chat_req(messages: Vec<Message>) -> ChatRequest {
+        ChatRequest {
+            model: "command-a-03-2025".into(),
+            messages,
+            max_tokens: None,
+            temperature: None,
+            top_p: None,
+            stop: vec![],
+            stream: false,
+            tools: vec![],
+            tool_choice: None,
+            thinking: None,
+            extra: Default::default(),
+        }
+    }
+
+    #[test]
+    fn assistant_text_beside_tool_calls_becomes_tool_plan() {
+        // Cohere 400s on "messages with non-empty 'tool_calls' cannot contain content items of type
+        // 'text'"; the text is the turn's `tool_plan`.
+        let mut assistant = Message::text(Role::Assistant, "Let me check the weather.");
+        assistant.tool_calls = vec![llmleaf_model::ToolCall {
+            id: "call_1".into(),
+            name: "get_weather".into(),
+            arguments: "{\"city\":\"Tokyo\"}".into(),
+        }];
+        let wire = request_to_cohere(&chat_req(vec![
+            Message::text(Role::User, "weather?"),
+            assistant,
+        ]));
+        let msg = &wire["messages"][1];
+        assert_eq!(msg["tool_plan"], "Let me check the weather.");
+        assert!(msg.get("content").is_none());
+        assert_eq!(
+            msg["tool_calls"][0],
+            json!({ "id": "call_1", "type": "function",
+                    "function": { "name": "get_weather", "arguments": "{\"city\":\"Tokyo\"}" } })
+        );
+    }
+
+    #[test]
+    fn user_images_become_image_url_blocks() {
+        let user = Message {
+            role: Role::User,
+            content: vec![
+                ContentPart::Text {
+                    text: "what is this?".into(),
+                },
+                ContentPart::ImageUrl {
+                    url: "data:image/png;base64,AAAA".into(),
+                    detail: Some("low".into()),
+                },
+            ],
+            tool_calls: vec![],
+            tool_call_id: None,
+            name: None,
+        };
+        let wire = request_to_cohere(&chat_req(vec![user]));
+        assert_eq!(
+            wire["messages"][0]["content"],
+            json!([
+                { "type": "text", "text": "what is this?" },
+                { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA", "detail": "low" } }
+            ])
+        );
+    }
+
+    #[test]
+    fn tools_without_parameters_or_description_stay_valid() {
+        let mut req = chat_req(vec![Message::text(Role::User, "hi")]);
+        req.tools = vec![ToolDef {
+            name: "now".into(),
+            description: None,
+            parameters: Value::Null,
+        }];
+        let wire = request_to_cohere(&req);
+        let function = &wire["tools"][0]["function"];
+        assert!(function.get("description").is_none());
+        assert_eq!(
+            function["parameters"],
+            json!({ "type": "object", "properties": {} })
+        );
+    }
+
+    #[test]
+    fn openai_sdk_extras_do_not_reach_cohere_verbatim() {
+        // Cohere 422s on unknown fields. What an OpenAI SDK chat call adds is mapped or met.
+        let mut req = chat_req(vec![Message::text(Role::User, "hi")]);
+        for (k, v) in [
+            ("stream_options", json!({ "include_usage": true })),
+            ("user", json!("u-1")),
+            ("parallel_tool_calls", json!(true)),
+            ("n", json!(1)),
+            ("seed", json!(7)),
+            ("documents", json!(["doc"])),
+            (
+                "response_format",
+                json!({ "type": "json_schema",
+                        "json_schema": { "name": "x", "strict": true,
+                                         "schema": { "type": "object", "properties": {} } } }),
+            ),
+        ] {
+            req.extra.insert(k.into(), v);
+        }
+        let wire = request_to_cohere(&req);
+        for dropped in ["stream_options", "user", "parallel_tool_calls", "n"] {
+            assert!(wire.get(dropped).is_none(), "{dropped}");
+        }
+        // Cohere's own fields ride through; JSON-schema output takes Cohere's spelling.
+        assert_eq!(wire["seed"], 7);
+        assert_eq!(wire["documents"], json!(["doc"]));
+        assert_eq!(
+            wire["response_format"],
+            json!({ "type": "json_object", "json_schema": { "type": "object", "properties": {} } })
+        );
+    }
+
+    #[test]
+    fn codex_responses_extras_map_onto_cohere() {
+        let mut req = chat_req(vec![Message::text(Role::User, "hi")]);
+        req.extra.insert("store".into(), json!(false));
+        req.extra
+            .insert("include".into(), json!(["reasoning.encrypted_content"]));
+        req.extra.insert("prompt_cache_key".into(), json!("k"));
+        req.extra.insert(
+            "reasoning".into(),
+            json!({ "effort": "medium", "summary": "auto" }),
+        );
+        req.extra.insert(
+            "text".into(),
+            json!({ "verbosity": "low",
+                    "format": { "type": "json_schema", "name": "x",
+                                "schema": { "type": "object" } } }),
+        );
+        let wire = request_to_cohere(&req);
+        for dropped in ["store", "include", "prompt_cache_key", "reasoning", "text"] {
+            assert!(wire.get(dropped).is_none(), "{dropped}");
+        }
+        assert_eq!(
+            wire["thinking"],
+            json!({ "type": "enabled", "token_budget": 4096 })
+        );
+        assert_eq!(
+            wire["response_format"],
+            json!({ "type": "json_object", "json_schema": { "type": "object" } })
+        );
+
+        // `none` turns Cohere's default-on reasoning off; asks Cohere cannot serve still go upstream.
+        let mut req = chat_req(vec![Message::text(Role::User, "hi")]);
+        req.extra.insert("reasoning_effort".into(), json!("none"));
+        req.extra.insert("store".into(), json!(true));
+        req.extra
+            .insert("include".into(), json!(["message.output_text.logprobs"]));
+        let wire = request_to_cohere(&req);
+        assert_eq!(wire["thinking"], json!({ "type": "disabled" }));
+        assert_eq!(wire["store"], true);
+        assert_eq!(wire["include"], json!(["message.output_text.logprobs"]));
+    }
+
+    #[test]
+    fn collected_response_reads_v2_usage_thinking_and_tool_plan() {
+        let resp = json!({
+            "id": "c2",
+            "finish_reason": "TOOL_CALL",
+            "message": {
+                "role": "assistant",
+                "content": [{ "type": "thinking", "thinking": "need weather" }],
+                "tool_plan": "I will look it up.",
+                "tool_calls": [{ "id": "t1", "type": "function",
+                                 "function": { "name": "w", "arguments": "{}" } }]
+            },
+            "usage": {
+                "billed_units": { "input_tokens": 5, "output_tokens": 3 },
+                "tokens": { "input_tokens": 12, "output_tokens": 6 },
+                "cached_tokens": 4
+            }
+        });
+        let response = llmleaf_model::collect_chunks(cohere_to_chunks(resp, "command-a"));
+        let choice = &response.choices[0];
+        assert_eq!(
+            choice.thinking,
+            vec![ContentPart::Thinking {
+                thinking: "need weather".into(),
+                signature: None
+            }]
+        );
+        assert_eq!(choice.text, "I will look it up.");
+        assert_eq!(choice.tool_calls[0].id, "t1");
+        assert_eq!(response.usage.prompt_tokens, 12);
+        assert_eq!(response.usage.completion_tokens, 6);
+        assert_eq!(response.usage.cache_read_tokens, 4);
+    }
+
+    #[test]
+    fn stream_maps_thinking_and_tool_plan_deltas() {
+        let mut state = CohereStreamState {
+            model: "command-a-reasoning".into(),
+        };
+        let events = [
+            json!({ "type": "message-start", "id": "c3" }),
+            json!({ "type": "content-start", "index": 0,
+                    "delta": { "message": { "content": { "type": "thinking", "thinking": "" } } } }),
+            json!({ "type": "content-delta", "index": 0,
+                    "delta": { "message": { "content": { "thinking": "hmm" } } } }),
+            json!({ "type": "content-delta", "index": 1,
+                    "delta": { "message": { "content": { "text": "answer" } } } }),
+            json!({ "type": "message-end",
+                    "delta": { "finish_reason": "COMPLETE",
+                               "usage": { "tokens": { "input_tokens": 3, "output_tokens": 2 },
+                                          "cached_tokens": 1 } } }),
+        ];
+        let chunks: Vec<_> = events
+            .iter()
+            .flat_map(|event| cohere_event_to_chunks(event, &mut state).unwrap())
+            .collect();
+        assert!(chunks
+            .iter()
+            .any(|c| matches!(c, StreamChunk::Thinking { delta, .. } if delta == "hmm")));
+        let response = llmleaf_model::collect_chunks(chunks);
+        assert_eq!(response.choices[0].text, "answer");
+        assert_eq!(response.usage.cache_read_tokens, 1);
+
+        let plan = json!({ "type": "tool-plan-delta",
+                           "delta": { "message": { "tool_plan": "I will search." } } });
+        let chunks = cohere_event_to_chunks(&plan, &mut state).unwrap();
+        assert!(
+            matches!(&chunks[..], [StreamChunk::Content { delta, .. }] if delta == "I will search.")
+        );
+    }
+
+    #[test]
+    fn embed_maps_dimensions_and_request_input_type() {
+        let mut req = EmbeddingRequest {
+            model: "embed-v4.0".into(),
+            input: vec!["q".into()],
+            dimensions: Some(256),
+            encoding_format: None,
+            extra: Default::default(),
+        };
+        req.extra.insert("input_type".into(), json!("search_query"));
+        req.extra.insert("user".into(), json!("u-1"));
+        let wire = embedding_request_to_cohere(&req, "search_document");
+        assert_eq!(wire["output_dimension"], 256);
+        assert_eq!(wire["input_type"], "search_query");
+        assert!(wire.get("user").is_none());
     }
 }

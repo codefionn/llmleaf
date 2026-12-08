@@ -29,11 +29,55 @@ pub use crate::http::sse_payloads;
 /// `stream_options.include_usage` so a terminal usage frame still arrives. The `false` branch is
 /// byte-identical to the original collect-only mapping.
 pub fn request_to_openai(req: &ChatRequest, max_tokens_field: &str, stream: bool) -> Value {
+    request_to_openai_with(req, max_tokens_field, ReasoningReplay::Drop, stream)
+}
+
+/// How an assistant turn's canonical reasoning parts ([`ContentPart::Thinking`] /
+/// [`ContentPart::RedactedThinking`]) are replayed on the chat wire.
+///
+/// Stock OpenAI Chat Completions has no input field for reasoning, so the default drops these parts at
+/// this edge. Some compatible brands *require* the prior reasoning back: DeepSeek's thinking mode
+/// answers HTTP 400 when a tool-calling conversation omits `reasoning_content` on earlier assistant
+/// turns, and OpenRouter asks for `reasoning_details` to be returned unmodified so signed reasoning
+/// (Claude, Gemini thought signatures) survives a tool loop. Those brands opt in; the field names are
+/// each brand's documented dialect (principle 7), never sent to a brand that has not opted in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[allow(
+    dead_code,
+    reason = "the opt-in variants are selected per brand in compat.rs's brand table (not yet wired)"
+)]
+pub enum ReasoningReplay {
+    /// Drop reasoning parts (stock OpenAI and every brand that has not opted in).
+    #[default]
+    Drop,
+    /// One `reasoning_content` string per assistant turn: the open reasoning text, concatenated in
+    /// order (DeepSeek thinking mode; OpenRouter accepts it as an alias of `reasoning`).
+    ReasoningContent,
+    /// OpenRouter's structured shape: the open text under `reasoning` plus a `reasoning_details[]`
+    /// array (`reasoning.text` with its `signature`, `reasoning.encrypted` with its `data`), in block
+    /// order. It is the same shape llmleaf's own chat surface emits, so signed reasoning round-trips.
+    ReasoningDetails,
+}
+
+/// [`request_to_openai`] with an explicit [`ReasoningReplay`] policy for assistant-turn reasoning.
+/// The brand table picks the policy; the default ([`ReasoningReplay::Drop`]) is byte-identical to
+/// [`request_to_openai`].
+pub fn request_to_openai_with(
+    req: &ChatRequest,
+    max_tokens_field: &str,
+    reasoning: ReasoningReplay,
+    stream: bool,
+) -> Value {
     let mut obj = Map::new();
     obj.insert("model".into(), json!(req.model));
     obj.insert(
         "messages".into(),
-        Value::Array(req.messages.iter().map(message_to_openai).collect()),
+        Value::Array(
+            req.messages
+                .iter()
+                .map(|m| message_to_openai(m, reasoning))
+                .collect(),
+        ),
     );
     if let Some(v) = req.max_tokens {
         obj.insert(max_tokens_field.to_string(), json!(v));
@@ -57,7 +101,12 @@ pub fn request_to_openai(req: &ChatRequest, max_tokens_field: &str, stream: bool
                 if let Some(desc) = &t.description {
                     function.insert("description".into(), json!(desc));
                 }
-                function.insert("parameters".into(), t.parameters.clone());
+                // `parameters` is optional on the wire ("omitting it defines a function with an empty
+                // parameter list"); a tool declared without a schema is canonical `Null`, and a literal
+                // `"parameters": null` is a type error upstream, so it is omitted instead.
+                if !t.parameters.is_null() {
+                    function.insert("parameters".into(), t.parameters.clone());
+                }
                 json!({ "type": "function", "function": Value::Object(function) })
             })
             .collect();
@@ -69,16 +118,29 @@ pub fn request_to_openai(req: &ChatRequest, max_tokens_field: &str, stream: bool
     if let Some(t) = req.thinking {
         obj.insert("reasoning_effort".into(), json!(thinking_effort(t)));
     }
-    // Pass through anything the consumer sent that we don't model (principle 7).
+    // Pass through anything the consumer sent that we don't model (principle 7). `stream_options` is
+    // the exception: it qualifies the *upstream transport*, which this mapping chooses (`stream`), not
+    // the consumer, so it is handled below.
     for (k, v) in &req.extra {
-        obj.entry(k.clone()).or_insert_with(|| v.clone());
+        if k != "stream_options" {
+            obj.entry(k.clone()).or_insert_with(|| v.clone());
+        }
     }
     obj.insert("stream".into(), json!(stream));
     if stream {
         // Ask upstream to report usage in a terminal SSE frame so the canonical stream still carries
-        // token accounting (principle 5: the core relays provider usage, it never counts).
-        obj.insert("stream_options".into(), json!({ "include_usage": true }));
+        // token accounting (principle 5: the core relays provider usage, it never counts). Any other
+        // option the consumer set (e.g. `include_obfuscation`) is kept.
+        let mut opts = match req.extra.get("stream_options") {
+            Some(Value::Object(o)) => o.clone(),
+            _ => Map::new(),
+        };
+        opts.insert("include_usage".into(), json!(true));
+        obj.insert("stream_options".into(), Value::Object(opts));
     }
+    // A collected upstream call (`stream: false`) never carries `stream_options`, even when the
+    // consumer streamed and sent one: OpenAI rejects it ("Only set this when you set `stream: true`"),
+    // and the gateway re-streams the collected response itself.
     Value::Object(obj)
 }
 
@@ -103,7 +165,7 @@ fn tool_choice_to_openai(tc: &ToolChoice) -> Value {
     }
 }
 
-fn message_to_openai(msg: &Message) -> Value {
+fn message_to_openai(msg: &Message, reasoning: ReasoningReplay) -> Value {
     let role = match msg.role {
         Role::System => "system",
         Role::User => "user",
@@ -113,17 +175,9 @@ fn message_to_openai(msg: &Message) -> Value {
     let mut obj = Map::new();
     obj.insert("role".into(), json!(role));
 
-    // A single text part collapses to a string (the common, cheapest case); otherwise emit parts.
-    if msg.content.len() == 1 {
-        if let ContentPart::Text { text } = &msg.content[0] {
-            obj.insert("content".into(), json!(text));
-        } else {
-            obj.insert("content".into(), content_parts(msg));
-        }
-    } else if msg.content.is_empty() {
-        obj.insert("content".into(), Value::Null);
-    } else {
-        obj.insert("content".into(), content_parts(msg));
+    obj.insert("content".into(), message_content(msg));
+    if msg.role == Role::Assistant {
+        replay_reasoning(msg, reasoning, &mut obj);
     }
 
     if !msg.tool_calls.is_empty() {
@@ -149,31 +203,118 @@ fn message_to_openai(msg: &Message) -> Value {
     Value::Object(obj)
 }
 
-fn content_parts(msg: &Message) -> Value {
-    let parts: Vec<Value> = msg
-        .content
-        .iter()
-        .filter_map(|p| match p {
-            ContentPart::Text { text } => Some(json!({ "type": "text", "text": text })),
-            ContentPart::ImageUrl { url, detail } => {
-                let mut image_url = Map::new();
-                image_url.insert("url".into(), json!(url));
-                if let Some(detail) = detail {
-                    image_url.insert("detail".into(), json!(detail));
-                }
-                Some(json!({ "type": "image_url", "image_url": Value::Object(image_url) }))
+/// A message's `content` on the chat wire.
+///
+/// Reasoning and compaction parts have no chat-wire content shape (reasoning is replayed, when a brand
+/// opts in, as a message-level field: [`replay_reasoning`]), so only the remaining parts count:
+/// - one text part collapses to a plain string (the common, cheapest case, and the only shape some
+///   compatible vendors accept on an assistant turn);
+/// - no part left becomes `null` on an assistant turn that carries tool calls (the documented shape)
+///   and `""` everywhere else. Never `[]`: OpenAI rejects an empty content array ("expected an array
+///   with minimum length 1"), which is exactly what a thinking-only assistant turn before a tool call
+///   used to produce;
+/// - otherwise an array of typed parts.
+fn message_content(msg: &Message) -> Value {
+    let mut parts = msg.content.iter().filter(|p| is_wire_content(p));
+    let Some(first) = parts.next() else {
+        return if msg.role == Role::Assistant && !msg.tool_calls.is_empty() {
+            Value::Null
+        } else {
+            Value::String(String::new())
+        };
+    };
+    let Some(second) = parts.next() else {
+        if let ContentPart::Text { text } = first {
+            return json!(text);
+        }
+        return Value::Array(vec![content_part_to_openai(first)]);
+    };
+    let mut out = vec![
+        content_part_to_openai(first),
+        content_part_to_openai(second),
+    ];
+    out.extend(parts.map(content_part_to_openai));
+    Value::Array(out)
+}
+
+/// Whether a canonical part is carried in the chat wire's `content` array.
+fn is_wire_content(part: &ContentPart) -> bool {
+    matches!(
+        part,
+        ContentPart::Text { .. } | ContentPart::ImageUrl { .. } | ContentPart::InputAudio { .. }
+    )
+}
+
+/// One content part ([`is_wire_content`] parts only) → its typed chat-wire object.
+fn content_part_to_openai(part: &ContentPart) -> Value {
+    match part {
+        ContentPart::Text { text } => json!({ "type": "text", "text": text }),
+        ContentPart::ImageUrl { url, detail } => {
+            let mut image_url = Map::new();
+            image_url.insert("url".into(), json!(url));
+            if let Some(detail) = detail {
+                image_url.insert("detail".into(), json!(detail));
             }
-            ContentPart::InputAudio { data, format } => Some(json!({
-                "type": "input_audio",
-                "input_audio": { "data": data, "format": format },
-            })),
-            // OpenAI chat completions has no field for replayed reasoning (it is server-side on o-series
-            // models); reasoning does not port across providers, so drop these blocks at this edge.
-            ContentPart::Thinking { .. } | ContentPart::RedactedThinking { .. } => None,
-            ContentPart::Compaction { .. } => None,
-        })
-        .collect();
-    Value::Array(parts)
+            json!({ "type": "image_url", "image_url": Value::Object(image_url) })
+        }
+        ContentPart::InputAudio { data, format } => json!({
+            "type": "input_audio",
+            "input_audio": { "data": data, "format": format },
+        }),
+        // Filtered out by `is_wire_content`; reasoning and compaction never reach the content array.
+        ContentPart::Thinking { .. }
+        | ContentPart::RedactedThinking { .. }
+        | ContentPart::Compaction { .. } => Value::Null,
+    }
+}
+
+/// Replay an assistant turn's reasoning parts as the message-level field the brand's dialect names
+/// ([`ReasoningReplay`]). Nothing is added when the turn carries no reasoning, so a turn that never
+/// reasoned is sent exactly as before.
+fn replay_reasoning(msg: &Message, policy: ReasoningReplay, obj: &mut Map<String, Value>) {
+    if policy == ReasoningReplay::Drop {
+        return;
+    }
+    let mut text = String::new();
+    let mut details = Vec::new();
+    for part in &msg.content {
+        match part {
+            ContentPart::Thinking {
+                thinking,
+                signature,
+            } => {
+                text.push_str(thinking);
+                let mut d = Map::new();
+                d.insert("type".into(), json!("reasoning.text"));
+                d.insert("text".into(), json!(thinking));
+                if let Some(sig) = signature {
+                    d.insert("signature".into(), json!(sig));
+                }
+                details.push(Value::Object(d));
+            }
+            // A Gemini thought signature reads as corrupt encrypted reasoning anywhere else.
+            ContentPart::RedactedThinking { data } if !crate::is_gemini_signature(data) => {
+                details.push(json!({ "type": "reasoning.encrypted", "data": data }));
+            }
+            _ => {}
+        }
+    }
+    if details.is_empty() {
+        return;
+    }
+    match policy {
+        ReasoningReplay::Drop => {}
+        ReasoningReplay::ReasoningContent => {
+            // Encrypted blocks have no open text to carry here; the open text is the whole field.
+            obj.insert("reasoning_content".into(), Value::String(text));
+        }
+        ReasoningReplay::ReasoningDetails => {
+            if !text.is_empty() {
+                obj.insert("reasoning".into(), Value::String(text));
+            }
+            obj.insert("reasoning_details".into(), Value::Array(details));
+        }
+    }
 }
 
 /// OpenAI response object → canonical chunks (Start, per-choice content/tool calls, Usage, Finish).
@@ -196,19 +337,9 @@ pub fn openai_to_chunks(value: Value, fallback_model: &str) -> Vec<StreamChunk> 
             let index = choice.get("index").and_then(Value::as_u64).unwrap_or(0) as u32;
             let message = choice.get("message");
 
-            // Open reasoning text, ordered ahead of the visible answer it justifies. OpenRouter
-            // emits `reasoning`, DeepSeek `reasoning_content`; stock OpenAI keeps o-series
-            // reasoning server-side and emits neither.
-            if let Some(reasoning) = message
-                .and_then(|m| m.get("reasoning").or_else(|| m.get("reasoning_content")))
-                .and_then(Value::as_str)
-            {
-                if !reasoning.is_empty() {
-                    chunks.push(StreamChunk::Thinking {
-                        index,
-                        delta: reasoning.to_string(),
-                    });
-                }
+            // Reasoning, ordered ahead of the visible answer it justifies ([`push_reasoning`]).
+            if let Some(m) = message {
+                push_reasoning(m, index, &mut chunks);
             }
 
             if let Some(content) = message
@@ -256,30 +387,98 @@ pub fn openai_to_chunks(value: Value, fallback_model: &str) -> Vec<StreamChunk> 
         }
     }
 
-    if let Some(usage) = value.get("usage") {
-        chunks.push(StreamChunk::Usage(Usage {
-            prompt_tokens: usage
-                .get("prompt_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-            completion_tokens: usage
-                .get("completion_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-            total_tokens: usage
-                .get("total_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-            cost_usd: None,
-            // OpenAI/OpenRouter report cache hits under `prompt_tokens_details.cached_tokens`
-            // (automatic prompt caching); DeepSeek uses `prompt_cache_hit_tokens`. Either maps to the
-            // canonical cache-read counter; there is no client-driven cache write, so creation is 0.
-            cache_read_tokens: openai_cache_read_tokens(usage),
-            cache_creation_tokens: 0,
-        }));
+    if let Some(usage) = value.get("usage").filter(|u| u.is_object()) {
+        chunks.push(StreamChunk::Usage(openai_usage(usage)));
     }
 
     chunks
+}
+
+/// An OpenAI-style `usage` object → canonical [`Usage`], shared by the collected and streaming paths.
+/// Every field is relayed, never computed (principle 5): cache hits via [`openai_cache_read_tokens`],
+/// and OpenRouter's `cost` (the USD amount it charged, "always included" in its usage) as
+/// `cost_usd`, the same field the Responses wire relays. Absent cost (stock OpenAI) stays `None` so
+/// the pricing dataset can fill it downstream.
+fn openai_usage(usage: &Value) -> Usage {
+    let count = |k: &str| usage.get(k).and_then(Value::as_u64).unwrap_or(0);
+    Usage {
+        prompt_tokens: count("prompt_tokens"),
+        completion_tokens: count("completion_tokens"),
+        total_tokens: count("total_tokens"),
+        cost_usd: usage.get("cost").and_then(Value::as_f64),
+        cache_read_tokens: openai_cache_read_tokens(usage),
+        // OpenAI-wire caching is automatic: there is no client-driven cache write to relay.
+        cache_creation_tokens: 0,
+    }
+}
+
+/// The non-empty reasoning text of one OpenRouter `reasoning_details[]` entry, if it carries any.
+fn detail_text(d: &Value) -> Option<&str> {
+    match d.get("type").and_then(Value::as_str) {
+        Some("reasoning.text") => d.get("text").and_then(Value::as_str),
+        Some("reasoning.summary") => d.get("summary").and_then(Value::as_str),
+        _ => None,
+    }
+    .filter(|t| !t.is_empty())
+}
+
+/// Reasoning carried on a response `message` or a streaming `delta` → canonical chunks, in order.
+///
+/// Open text arrives as OpenRouter's `reasoning` or DeepSeek/Moonshot/Z.ai's `reasoning_content`
+/// string. OpenRouter additionally sends `reasoning_details[]`, the structured form it asks clients to
+/// replay unmodified: `reasoning.text` (`text` + `signature`), `reasoning.summary` (`summary`), and
+/// `reasoning.encrypted` (`data`). When the details carry the reasoning text they are the source (so
+/// each block's signature lands right after its own text, keeping multi-block order exact) and the
+/// duplicate flat string is skipped; otherwise the flat string supplies the text and the details only
+/// contribute signatures and encrypted blocks. Stock OpenAI keeps reasoning server-side and sends none.
+fn push_reasoning(container: &Value, index: u32, out: &mut Vec<StreamChunk>) {
+    let details = container
+        .get("reasoning_details")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let text_in_details = details.iter().any(|d| detail_text(d).is_some());
+    if !text_in_details {
+        if let Some(text) = container
+            .get("reasoning")
+            .or_else(|| container.get("reasoning_content"))
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+        {
+            out.push(StreamChunk::Thinking {
+                index,
+                delta: text.to_string(),
+            });
+        }
+    }
+    for d in details {
+        if let Some(text) = detail_text(d) {
+            out.push(StreamChunk::Thinking {
+                index,
+                delta: text.to_string(),
+            });
+        }
+        let field = |k: &str| d.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
+        match d.get("type").and_then(Value::as_str) {
+            Some("reasoning.text") => {
+                if let Some(signature) = field("signature") {
+                    out.push(StreamChunk::ThinkingSignature {
+                        index,
+                        signature: signature.to_string(),
+                    });
+                }
+            }
+            Some("reasoning.encrypted") => {
+                if let Some(data) = field("data") {
+                    out.push(StreamChunk::RedactedThinking {
+                        index,
+                        data: data.to_string(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Cache-read (hit) input tokens from an OpenAI-style `usage` object. OpenAI and OpenRouter (a
@@ -292,6 +491,8 @@ fn openai_cache_read_tokens(usage: &Value) -> u64 {
         .and_then(|d| d.get("cached_tokens"))
         .and_then(Value::as_u64)
         .or_else(|| usage.get("prompt_cache_hit_tokens").and_then(Value::as_u64))
+        // Moonshot/Kimi report cache hits as a top-level `cached_tokens`.
+        .or_else(|| usage.get("cached_tokens").and_then(Value::as_u64))
         .unwrap_or(0)
 }
 
@@ -300,6 +501,9 @@ fn map_finish(reason: &str) -> FinishReason {
         "length" => FinishReason::Length,
         "tool_calls" | "function_call" => FinishReason::ToolCalls,
         "content_filter" => FinishReason::ContentFilter,
+        // OpenRouter ends a stream that failed after the 200 with `finish_reason: "error"` (alongside a
+        // top-level `error` object, see [`openai_error_frame`]); it must not read as a clean stop.
+        "error" => FinishReason::Error,
         _ => FinishReason::Stop,
     }
 }
@@ -342,19 +546,9 @@ pub fn openai_chunk_to_canonical(
             let index = choice.get("index").and_then(Value::as_u64).unwrap_or(0) as u32;
             let delta = choice.get("delta");
 
-            // Open reasoning deltas — OpenRouter's `delta.reasoning` / DeepSeek's
-            // `delta.reasoning_content` — become canonical Thinking chunks, same as the collected
-            // mirror above.
-            if let Some(reasoning) = delta
-                .and_then(|d| d.get("reasoning").or_else(|| d.get("reasoning_content")))
-                .and_then(Value::as_str)
-            {
-                if !reasoning.is_empty() {
-                    out.push(StreamChunk::Thinking {
-                        index,
-                        delta: reasoning.to_string(),
-                    });
-                }
+            // Reasoning deltas map exactly like the collected mirror above ([`push_reasoning`]).
+            if let Some(d) = delta {
+                push_reasoning(d, index, &mut out);
             }
 
             if let Some(content) = delta.and_then(|d| d.get("content")).and_then(Value::as_str) {
@@ -399,27 +593,8 @@ pub fn openai_chunk_to_canonical(
         }
     }
 
-    if let Some(usage) = value.get("usage").filter(|u| !u.is_null()) {
-        out.push(StreamChunk::Usage(Usage {
-            prompt_tokens: usage
-                .get("prompt_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-            completion_tokens: usage
-                .get("completion_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-            total_tokens: usage
-                .get("total_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-            cost_usd: None,
-            // OpenAI/OpenRouter report cache hits under `prompt_tokens_details.cached_tokens`
-            // (automatic prompt caching); DeepSeek uses `prompt_cache_hit_tokens`. Either maps to the
-            // canonical cache-read counter; there is no client-driven cache write, so creation is 0.
-            cache_read_tokens: openai_cache_read_tokens(usage),
-            cache_creation_tokens: 0,
-        }));
+    if let Some(usage) = value.get("usage").filter(|u| u.is_object()) {
+        out.push(StreamChunk::Usage(openai_usage(usage)));
     }
 
     out
@@ -470,7 +645,7 @@ pub fn openai_sse_to_stream_checked(
                 }
                 match serde_json::from_str::<Value>(&payload) {
                     Ok(v) => {
-                        if let Some(e) = check(&v) {
+                        if let Some(e) = openai_error_frame(&v).or_else(|| check(&v)) {
                             yield Err(e);
                             return;
                         }
@@ -489,6 +664,32 @@ pub fn openai_sse_to_stream_checked(
             }
         }
     })
+}
+
+/// An error delivered inside a 2xx body: a frame (or collected body) with a top-level `error` object.
+///
+/// Once an upstream has sent its 200 headers it can only report a later failure in the body. OpenRouter
+/// documents this for Chat Completions: the stream "ends with a chunk that carries a top-level `error`"
+/// (`{ code, message, metadata? }`, `code` mirroring an HTTP status) plus `finish_reason: "error"`,
+/// and a non-streaming body "may hold only an `error` object with no `choices`". vLLM and other
+/// OpenAI-compatible servers use the same `{ "error": { … } }` envelope. Mapping it to an error, rather
+/// than a stream that merely stops, keeps a truncated answer from reading as a successful one. The
+/// status is the numeric `code` when it is an HTTP error status, else 502 (an upstream failure).
+/// `pub` so a collected chat call can apply the same check to its JSON body.
+pub fn openai_error_frame(value: &Value) -> Option<ModelError> {
+    let err = value.get("error").filter(|e| !e.is_null())?;
+    let message = err
+        .get("message")
+        .and_then(Value::as_str)
+        .or_else(|| err.as_str())
+        .unwrap_or("upstream reported an error mid-response")
+        .to_string();
+    let status = err
+        .get("code")
+        .and_then(Value::as_u64)
+        .filter(|c| (400..=599).contains(c))
+        .map_or(502, |c| c as u16);
+    Some(ModelError::Upstream { status, message })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1835,6 +2036,258 @@ mod tests {
             thinking: None,
             extra: Default::default(),
         }
+    }
+
+    #[test]
+    fn tool_without_schema_omits_parameters() {
+        let mut req = sample_req();
+        req.tools = vec![llmleaf_model::ToolDef {
+            name: "now".into(),
+            description: None,
+            parameters: Value::Null,
+        }];
+        let wire = request_to_openai(&req, "max_tokens", false);
+        let function = &wire["tools"][0]["function"];
+        assert_eq!(function["name"], "now");
+        // Never `"parameters": null` (a type error upstream); omitted means "no parameters".
+        assert!(function.get("parameters").is_none());
+    }
+
+    #[test]
+    fn stream_options_only_ride_a_streaming_upstream() {
+        let mut req = sample_req();
+        req.extra.insert(
+            "stream_options".into(),
+            json!({ "include_usage": false, "include_obfuscation": false }),
+        );
+        // Collected upstream: OpenAI rejects stream_options without stream:true, so it is not sent.
+        let wire = request_to_openai(&req, "max_tokens", false);
+        assert_eq!(wire["stream"], false);
+        assert!(wire.get("stream_options").is_none());
+        // Streaming upstream: include_usage is forced on, the consumer's other options survive.
+        let wire = request_to_openai(&req, "max_tokens", true);
+        assert_eq!(
+            wire["stream_options"],
+            json!({ "include_usage": true, "include_obfuscation": false })
+        );
+    }
+
+    fn assistant(content: Vec<ContentPart>, with_call: bool) -> Message {
+        Message {
+            role: Role::Assistant,
+            content,
+            tool_calls: if with_call {
+                vec![llmleaf_model::ToolCall {
+                    id: "call_1".into(),
+                    name: "f".into(),
+                    arguments: "{}".into(),
+                }]
+            } else {
+                vec![]
+            },
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    fn thinking(text: &str, sig: Option<&str>) -> ContentPart {
+        ContentPart::Thinking {
+            thinking: text.into(),
+            signature: sig.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn content_never_becomes_an_empty_array() {
+        let content_of = |m: Message| {
+            let mut req = sample_req();
+            req.messages = vec![m];
+            request_to_openai(&req, "max_tokens", false)["messages"][0]["content"].clone()
+        };
+        // A thinking-only turn before a tool call used to serialize as `[]` (rejected upstream).
+        assert_eq!(
+            content_of(assistant(vec![thinking("hmm", Some("sig"))], true)),
+            Value::Null
+        );
+        // No tool calls: null is not legal, so the empty answer is "".
+        assert_eq!(
+            content_of(assistant(vec![thinking("hmm", None)], false)),
+            ""
+        );
+        assert_eq!(
+            content_of(Message {
+                content: vec![],
+                ..Message::text(Role::User, "")
+            }),
+            ""
+        );
+        // Reasoning ahead of the answer still collapses the lone text part to a string.
+        assert_eq!(
+            content_of(assistant(
+                vec![
+                    thinking("hmm", None),
+                    ContentPart::Text { text: "hi".into() }
+                ],
+                false
+            )),
+            "hi"
+        );
+    }
+
+    #[test]
+    fn reasoning_replay_is_opt_in_per_dialect() {
+        let mut req = sample_req();
+        req.messages.push(assistant(
+            vec![
+                thinking("a", Some("sig-a")),
+                ContentPart::RedactedThinking { data: "enc".into() },
+                thinking("b", None),
+            ],
+            true,
+        ));
+        let msg = |policy| {
+            request_to_openai_with(&req, "max_tokens", policy, false)["messages"][1].clone()
+        };
+
+        // Default: stock OpenAI has no reasoning input field.
+        let dropped = msg(ReasoningReplay::Drop);
+        assert_eq!(
+            dropped,
+            request_to_openai(&req, "max_tokens", false)["messages"][1]
+        );
+        assert!(dropped.get("reasoning_content").is_none());
+        assert!(dropped.get("reasoning_details").is_none());
+
+        // DeepSeek-style: the open text, in order, as one string.
+        assert_eq!(
+            msg(ReasoningReplay::ReasoningContent)["reasoning_content"],
+            "ab"
+        );
+
+        // OpenRouter-style: flat text plus the structured, signed blocks in order.
+        let details = msg(ReasoningReplay::ReasoningDetails);
+        assert_eq!(details["reasoning"], "ab");
+        assert_eq!(
+            details["reasoning_details"],
+            json!([
+                { "type": "reasoning.text", "text": "a", "signature": "sig-a" },
+                { "type": "reasoning.encrypted", "data": "enc" },
+                { "type": "reasoning.text", "text": "b" },
+            ])
+        );
+
+        // A turn without reasoning gains no field under any policy.
+        let mut plain = sample_req();
+        plain.messages.push(Message::text(Role::Assistant, "hi"));
+        let wire = request_to_openai_with(
+            &plain,
+            "max_tokens",
+            ReasoningReplay::ReasoningContent,
+            false,
+        );
+        assert!(wire["messages"][1].get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn openrouter_reasoning_details_keep_signatures_and_encrypted_blocks() {
+        // Collected: the details carry the text, so the duplicate flat `reasoning` is not re-emitted
+        // and each signature follows its own block.
+        let resp = json!({
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "reasoning": "ab",
+                    "reasoning_details": [
+                        { "type": "reasoning.text", "text": "a", "signature": "sig-a", "index": 0 },
+                        { "type": "reasoning.encrypted", "data": "enc", "index": 1 },
+                        { "type": "reasoning.text", "text": "b", "signature": "sig-b", "index": 2 }
+                    ],
+                    "content": "hi"
+                },
+                "finish_reason": "stop"
+            }]
+        });
+        let chunks = openai_to_chunks(resp, "m");
+        let got: Vec<String> = chunks
+            .iter()
+            .filter_map(|c| match c {
+                StreamChunk::Thinking { delta, .. } => Some(format!("t:{delta}")),
+                StreamChunk::ThinkingSignature { signature, .. } => Some(format!("s:{signature}")),
+                StreamChunk::RedactedThinking { data, .. } => Some(format!("r:{data}")),
+                StreamChunk::Content { delta, .. } => Some(format!("c:{delta}")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(got, ["t:a", "s:sig-a", "r:enc", "t:b", "s:sig-b", "c:hi"]);
+
+        // Streaming: text arrives flat while a later delta carries only the signature.
+        let mut seen = true;
+        let text = openai_chunk_to_canonical(
+            &json!({ "choices": [{ "index": 0, "delta": { "reasoning": "a" } }] }),
+            &mut seen,
+            "m",
+        );
+        assert!(matches!(text.as_slice(), [StreamChunk::Thinking { delta, .. }] if delta == "a"));
+        let sig = openai_chunk_to_canonical(
+            &json!({ "choices": [{ "index": 0, "delta": {
+                "reasoning": "",
+                "reasoning_details": [{ "type": "reasoning.text", "text": "", "signature": "sig-a" }]
+            } }] }),
+            &mut seen,
+            "m",
+        );
+        assert!(
+            matches!(sig.as_slice(), [StreamChunk::ThinkingSignature { signature, .. }] if signature == "sig-a")
+        );
+    }
+
+    #[test]
+    fn usage_relays_openrouter_cost_and_cache_hits() {
+        let mut seen = true;
+        let u = openai_chunk_to_canonical(
+            &json!({ "choices": [], "usage": {
+                "prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12, "cost": 0.0042,
+                "prompt_tokens_details": { "cached_tokens": 8 }
+            } }),
+            &mut seen,
+            "m",
+        );
+        match u.as_slice() {
+            [StreamChunk::Usage(usage)] => {
+                assert_eq!(usage.cost_usd, Some(0.0042));
+                assert_eq!(usage.cache_read_tokens, 8);
+                assert_eq!(usage.total_tokens, 12);
+            }
+            other => panic!("expected usage, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn mid_stream_error_frame_ends_the_stream_with_an_error() {
+        let frames = concat!(
+            "data: {\"id\":\"gen-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"par\"}}]}\n\n",
+            ": OPENROUTER PROCESSING\n\n",
+            "data: {\"id\":\"gen-1\",\"error\":{\"code\":502,\"message\":\"Provider disconnected\"},",
+            "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\"}]}\n\n",
+        );
+        let body: crate::transport::BytesStream = Box::pin(futures::stream::iter(vec![Ok(
+            bytes::Bytes::from_static(frames.as_bytes()),
+        )]));
+        let items: Vec<_> = openai_sse_to_stream(body, "m".into()).collect().await;
+        assert!(matches!(&items[1], Ok(StreamChunk::Content { delta, .. }) if delta == "par"));
+        assert!(matches!(
+            items.last(),
+            Some(Err(ModelError::Upstream { status: 502, message })) if message == "Provider disconnected"
+        ));
+        // The terminal reason alone (no error object) is still not a clean stop.
+        assert_eq!(map_finish("error"), FinishReason::Error);
+        // A non-HTTP code falls back to 502; a null `error` is no error.
+        assert!(matches!(
+            openai_error_frame(&json!({ "error": { "code": "server_error", "message": "x" } })),
+            Some(ModelError::Upstream { status: 502, .. })
+        ));
+        assert!(openai_error_frame(&json!({ "error": null, "choices": [] })).is_none());
     }
 
     #[test]

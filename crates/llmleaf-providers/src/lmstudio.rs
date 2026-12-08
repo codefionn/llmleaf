@@ -158,6 +158,8 @@ fn lmstudio_model_to_info(item: &Value) -> Option<ModelInfo> {
         "quantization",
         "state",
         "loaded_context_length",
+        // Added in LM Studio 0.3.16: the declared capability list (e.g. `"tool_use"`).
+        "capabilities",
     ] {
         if let Some(v) = item.get(key) {
             if !v.is_null() {
@@ -200,7 +202,7 @@ mod tests {
                     "publisher": "lmstudio-community", "arch": "llama",
                     "compatibility_type": "gguf", "quantization": "Q4_K_M",
                     "state": "loaded", "max_context_length": 131072,
-                    "loaded_context_length": 4096
+                    "loaded_context_length": 4096, "capabilities": ["tool_use"]
                 },
                 {
                     "id": "text-embedding-nomic-embed-text-v1.5", "object": "model",
@@ -227,6 +229,7 @@ mod tests {
         assert_eq!(out[1].modality, Some(Modality::Llm));
         assert_eq!(out[1].max_context, Some(131072));
         assert_eq!(out[1].extra.get("loaded_context_length").unwrap(), 4096);
+        assert_eq!(out[1].extra.get("capabilities").unwrap()[0], "tool_use");
 
         // embeddings → Embedding.
         assert_eq!(out[2].modality, Some(Modality::Embedding));

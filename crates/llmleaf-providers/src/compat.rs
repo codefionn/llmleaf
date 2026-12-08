@@ -12,7 +12,7 @@ use llmleaf_model::{
     collect_chunks, AudioChunk, AudioStream, BatchCounts, BatchHandle, BatchItem, BatchOutcome,
     BatchResult, BatchResultStream, BatchSpec, BatchStatus, ChatRequest, DecisionsRequest,
     DecisionsResponse, EmbeddingRequest, EmbeddingResponse, Modality, ModelError, ModelInfo,
-    RerankRequest, RerankResponse, ResponseStream, SpeechRequest, TranscriptionRequest,
+    RerankRequest, RerankResponse, ResponseStream, SpeechRequest, Thinking, TranscriptionRequest,
     TranscriptionResponse, VoiceInfo,
 };
 use llmleaf_provider::{Provider, ProviderCx, RealtimeParams, RealtimePeer};
@@ -29,11 +29,11 @@ use crate::openai_responses_wire::{
 };
 use crate::openai_wire::{
     audio_content_type, decode_speech_envelope, embedding_request_to_openai,
-    mistral_voices_to_canonical, openai_speech_model, openai_sse_to_stream,
+    mistral_voices_to_canonical, openai_error_frame, openai_speech_model, openai_sse_to_stream,
     openai_sse_to_stream_checked, openai_to_chunks, openai_to_embeddings, openai_to_rerank,
     openai_to_transcription, openai_voices, openai_wire_models_to_canonical,
-    openrouter_to_transcription, request_to_openai, rerank_request_to_openai,
-    speech_request_to_openai, transcription_request_to_openrouter,
+    openrouter_to_transcription, request_to_openai_with, rerank_request_to_openai,
+    speech_request_to_openai, transcription_request_to_openrouter, ReasoningReplay,
 };
 use crate::transport::{HttpRequest, HttpTransport, MultipartForm, RealtimeTransport, Transports};
 
@@ -115,10 +115,14 @@ const DEEPINFRA_PUBLIC_MODELS_URL: &str = "https://api.deepinfra.com/models/list
 /// `/models` fields. The shared tolerant parser accepts its `models` wrapper.
 const XAI_LANGUAGE_MODELS_URL: &str = "https://api.x.ai/v1/language-models";
 
-/// Exact chat IDs in Z.AI's published OpenAPI enums. GLM-5.3 is intentionally absent from the
-/// general endpoint until Z.AI publishes it there; GLM-OCR belongs to layout parsing, not chat.
-/// Source (checked 2026-08-14): <https://docs.z.ai/openapi.json>
+/// Exact chat IDs in Z.AI's published chat-completion `model` enum. GLM-OCR belongs to layout
+/// parsing, not chat. Source (checked 2026-12-08; GLM-5.4 and the GLM-5.3 family now appear in the
+/// general endpoint's enum): <https://docs.z.ai/api-reference/llm/chat-completion>
 const ZAI_MODELS: &[&str] = &[
+    "glm-5.4",
+    "glm-5.3",
+    "glm-5.3-flash",
+    "glm-5.3-flashx",
     "glm-5.2",
     "glm-5.1",
     "glm-5-turbo",
@@ -141,9 +145,17 @@ const ZAI_MODELS: &[&str] = &[
     "glm-4.5v",
 ];
 
-/// Current GLM Coding Plan IDs. GLM-5.2 and GLM-5.1 remain callable compatibility IDs that Z.AI
-/// automatically routes to GLM-5.3. Source: <https://docs.z.ai/devpack/overview>
-const ZAI_CODING_MODELS: &[&str] = &["glm-5.3", "glm-5-turbo", "glm-4.7", "glm-5.2", "glm-5.1"];
+/// Current GLM Coding Plan IDs ("All plans support GLM-5.4, GLM-5.3 and GLM-5.3-Flash"). The older
+/// rows remain callable compatibility IDs. Source: <https://docs.z.ai/devpack/faq>
+const ZAI_CODING_MODELS: &[&str] = &[
+    "glm-5.4",
+    "glm-5.3",
+    "glm-5.3-flash",
+    "glm-5-turbo",
+    "glm-4.7",
+    "glm-5.2",
+    "glm-5.1",
+];
 
 const MINIMAX_MODELS: &[&str] = &[
     "MiniMax-M2.7",
@@ -164,15 +176,6 @@ const KIMI_CODING_MODELS: &[&str] = &[
     "k3-256k",
     "kimi-for-coding",
     "kimi-for-coding-highspeed",
-];
-
-/// Current models on Perplexity's legacy Sonar Chat Completions surface.
-/// Source: <https://docs.perplexity.ai/docs/sonar/models>
-const PERPLEXITY_SONAR_MODELS: &[&str] = &[
-    "sonar",
-    "sonar-pro",
-    "sonar-reasoning-pro",
-    "sonar-deep-research",
 ];
 
 fn documented_models(brand: &Brand) -> Option<Vec<ModelInfo>> {
@@ -272,8 +275,9 @@ pub struct Brand {
     /// Which batch dialect this brand speaks (default [`BatchFlavor::Unsupported`]).
     pub batch_flavor: BatchFlavor,
     /// Which chat wire this brand serves by default ([`ChatApi::Completions`] for most brands;
-    /// OpenAI, Meta, and xAI use the Responses API as their primary surface). Overridable per instance via
-    /// `settings.chat_api`, with `settings.chat_with_audio_input_api` taking precedence for audio.
+    /// OpenAI, Meta, xAI, and Perplexity use the Responses API as their primary surface). Overridable
+    /// per instance via `settings.chat_api`, with `settings.chat_with_audio_input_api` taking
+    /// precedence for audio.
     pub chat_api: ChatApi,
     /// Which Responses-wire flavor the brand's `POST /responses` endpoint speaks (see
     /// [`ResponsesFlavor`]): [`ResponsesFlavor::OpenRouter`] for OpenRouter's beta endpoint (open
@@ -281,6 +285,28 @@ pub struct Brand {
     /// for a chained llmleaf node, [`ResponsesFlavor::OpenAi`] for everyone else. Only consulted when
     /// the effective chat API is [`ChatApi::Responses`].
     pub responses_flavor: ResponsesFlavor,
+    /// How this brand's Chat Completions surface wants a prior assistant turn's reasoning back
+    /// ([`ReasoningReplay`], applied by the shared wire mapping). Stock OpenAI has no input field for
+    /// it, so the default drops it. These vendors document a field and, for thinking models in a tool
+    /// loop, answer HTTP 400 when it is missing:
+    /// - DeepSeek ([`ReasoningReplay::ReasoningContent`]): "for requests that include tools, the
+    ///   reasoning_content must be fully passed back to the API in all subsequent requests"
+    ///   (<https://api-docs.deepseek.com/guides/thinking_mode>).
+    /// - Moonshot/Kimi (`ReasoningContent`): "you must keep the reasoning_content from the assistant
+    ///   message in the current turn's tool call within the context, otherwise an error will be
+    ///   thrown" (<https://platform.kimi.ai/docs/guide/use-thinking-models>).
+    /// - Z.AI (`ReasoningContent`): Preserved Thinking replays prior `reasoning_content` verbatim
+    ///   (<https://docs.z.ai/guides/capabilities/thinking-mode>).
+    /// - OpenRouter ([`ReasoningReplay::ReasoningDetails`]): `reasoning_details` must come back
+    ///   unmodified so signed reasoning (Claude signatures, Gemini 3 thought signatures, which Gemini
+    ///   3 validates strictly on function calling) survives a tool loop
+    ///   (<https://openrouter.ai/docs/use-cases/reasoning-tokens>).
+    pub reasoning_replay: ReasoningReplay,
+    /// A brand-specific `reasoning_effort` vocabulary for the canonical [`Thinking`] ladder on Chat
+    /// Completions, overriding the shared OpenAI low/medium/high mapping. `None` (the default) keeps
+    /// the shared mapping. Used where the vendor's accepted set differs and the shared spelling is
+    /// either rejected or loses the top rung (DeepSeek: [`deepseek_effort`]; Z.AI: [`zai_effort`]).
+    pub reasoning_effort_ladder: Option<fn(Thinking) -> &'static str>,
 }
 
 impl Brand {
@@ -310,6 +336,8 @@ impl Brand {
             batch_flavor: BatchFlavor::Unsupported,
             chat_api: ChatApi::Completions,
             responses_flavor: ResponsesFlavor::OpenAi,
+            reasoning_replay: ReasoningReplay::Drop,
+            reasoning_effort_ladder: None,
         };
         let bc = |name, default_endpoint, auth| Brand {
             name,
@@ -334,6 +362,8 @@ impl Brand {
             batch_flavor: BatchFlavor::Unsupported,
             chat_api: ChatApi::Completions,
             responses_flavor: ResponsesFlavor::OpenAi,
+            reasoning_replay: ReasoningReplay::Drop,
+            reasoning_effort_ladder: None,
         };
         Some(match kind {
             // OpenAI has a native Realtime WebSocket upstream, and its primary chat surface is now the
@@ -373,6 +403,8 @@ impl Brand {
                 // its providers, and usage carries the routed cost. The default chat wire stays
                 // completions while the endpoint is beta — opt in with `chat_api = "responses"`.
                 responses_flavor: ResponsesFlavor::OpenRouter,
+                // Signed reasoning (Claude/Gemini behind the router) must round-trip on tool loops.
+                reasoning_replay: ReasoningReplay::ReasoningDetails,
                 ..b(
                     "openrouter",
                     "https://openrouter.ai/api/v1",
@@ -454,9 +486,13 @@ impl Brand {
                 responses_flavor: ResponsesFlavor::Groq,
                 ..b("groq", "https://api.groq.com/openai/v1", AuthStyle::Bearer)
             },
-            // DeepSeek's base has no `/v1` segment (verified against official docs).
+            // DeepSeek's base has no `/v1` segment (verified against official docs). Thinking mode
+            // (on by default for current models) requires earlier reasoning back on tool-call turns, and
+            // its `reasoning_effort` vocabulary is none/low/high/max — see the two fields below.
             "deepseek" => Brand {
                 models_api: true,
+                reasoning_replay: ReasoningReplay::ReasoningContent,
+                reasoning_effort_ladder: Some(deepseek_effort),
                 ..b("deepseek", "https://api.deepseek.com", AuthStyle::Bearer)
             },
             // Baidu AI Cloud Qianfan's current mainland API is OpenAI-compatible at `/v2`: API keys
@@ -523,9 +559,20 @@ impl Brand {
                 responses_flavor: ResponsesFlavor::Llmleaf,
                 ..bc("llmleaf", "http://localhost:8080/v1", AuthStyle::Bearer)
             },
+            // Perplexity retired its Sonar Chat Completions models on 2026-09-27; the successor is
+            // the Agent API (`POST /v1/agent`), which also answers at `POST /v1/responses` as an
+            // OpenAI-Responses-compatible alias and lists its (third-party, `provider/model`) ids at
+            // `GET /v1/models` in the OpenAI list shape. Docs: "use https://api.perplexity.ai/v1"
+            // (<https://docs.perplexity.ai/docs/agent-api/openai-compatibility>). A deployment still on
+            // the old surface pins `endpoint = "https://api.perplexity.ai"` + `chat_api = "completions"`.
             "perplexity" => Brand {
-                documented_models: Some(PERPLEXITY_SONAR_MODELS),
-                ..b("perplexity", "https://api.perplexity.ai", AuthStyle::Bearer)
+                models_api: true,
+                chat_api: ChatApi::Responses,
+                ..b(
+                    "perplexity",
+                    "https://api.perplexity.ai/v1",
+                    AuthStyle::Bearer,
+                )
             },
             // NOTE: Ollama and LM Studio are NOT here — they are first-class native providers (their
             // own `/api/*` and `/api/v0/*` dialects), built directly in `lib.rs::build`, not OpenAI-wire
@@ -542,8 +589,12 @@ impl Brand {
             // Z.AI (Zhipu GLM), international host. The /api/paas/v4 base already carries the version
             // segment — unlike the OpenAI default there is no trailing /v1 to append. Mainland China
             // serves the same wire at https://open.bigmodel.cn/api/paas/v4 (an `endpoint` override).
+            // Thinking is on by default and GLM-5.4+ preserves it across turns, so earlier
+            // `reasoning_content` replays; GLM-5.3/5.4 accept only low/high/max effort.
             "zai" | "z.ai" | "glm" => Brand {
                 documented_models: Some(ZAI_MODELS),
+                reasoning_replay: ReasoningReplay::ReasoningContent,
+                reasoning_effort_ladder: Some(zai_effort),
                 ..b("zai", "https://api.z.ai/api/paas/v4", AuthStyle::Bearer)
             },
             // Z.AI's GLM Coding Plan (subscription): the same wire as `zai` on a dedicated base — the
@@ -555,6 +606,8 @@ impl Brand {
             "zai-coding" | "glm-coding" => Brand {
                 documented_models: Some(ZAI_CODING_MODELS),
                 allow_pricing_enrichment: false,
+                reasoning_replay: ReasoningReplay::ReasoningContent,
+                reasoning_effort_ladder: Some(zai_effort),
                 ..b(
                     "zai-coding",
                     "https://api.z.ai/api/coding/paas/v4",
@@ -569,6 +622,8 @@ impl Brand {
             "moonshot" | "kimi" | "kimi-k2" => Brand {
                 models_api: true,
                 batch_flavor: BatchFlavor::OpenAi,
+                // Kimi thinking models 400 on a tool-call turn missing its `reasoning_content`.
+                reasoning_replay: ReasoningReplay::ReasoningContent,
                 ..bc("moonshot", "https://api.moonshot.ai/v1", AuthStyle::Bearer)
             },
             // Moonshot's "Kimi for Coding" subscription: the same OpenAI wire on a dedicated host+path
@@ -579,6 +634,7 @@ impl Brand {
             "kimi-coding" | "kimi-for-coding" => Brand {
                 documented_models: Some(KIMI_CODING_MODELS),
                 allow_pricing_enrichment: false,
+                reasoning_replay: ReasoningReplay::ReasoningContent,
                 ..bc(
                     "kimi-coding",
                     "https://api.kimi.com/coding/v1",
@@ -642,6 +698,8 @@ impl Brand {
                 // store/include statelessness defaults.
                 chat_api: ChatApi::Completions,
                 responses_flavor: ResponsesFlavor::OpenAi,
+                reasoning_replay: ReasoningReplay::Drop,
+                reasoning_effort_ladder: None,
             },
             _ => return None,
         })
@@ -878,7 +936,7 @@ impl OpenAiCompatProvider {
     ) -> Result<ResponseStream, ModelError> {
         let url = self.build_url(cx, &req.model);
         if !cx.use_upstream_streaming(req.stream, self.brand.supports_stream) {
-            let body = request_to_openai(req, self.brand.max_tokens_field, false);
+            let body = self.chat_body(req, false);
             let http_req = self.apply_auth(HttpRequest::post(&url).json(body), cx);
             let value = post_json(&*self.http, http_req).await?;
             if let Some(err) = self.envelope_error(&value) {
@@ -887,7 +945,7 @@ impl OpenAiCompatProvider {
             let chunks = openai_to_chunks(value, &req.model);
             return Ok(Box::pin(stream::iter(chunks.into_iter().map(Ok))));
         }
-        let body = request_to_openai(req, self.brand.max_tokens_field, true);
+        let body = self.chat_body(req, true);
         let http_req = self.apply_auth(HttpRequest::post(&url).json(body), cx);
         let resp = send_checked(&*self.http, http_req).await?;
         if self.brand.base_resp_envelope {
@@ -919,14 +977,38 @@ impl OpenAiCompatProvider {
         Ok(openai_sse_to_stream(resp.body, req.model.clone()))
     }
 
-    /// The brand's 200-with-error envelope check ([`base_resp_error`]) when it carries one; `None`
-    /// for every envelope-free brand (the default — a single flag check, nothing parsed).
+    /// The Chat Completions body for this brand: the shared [`request_to_openai_with`] mapping with
+    /// this brand's [`Brand::reasoning_replay`] policy, plus its documented `reasoning_effort`
+    /// vocabulary ([`Brand::reasoning_effort_ladder`]). Shared by live chat and batch lines so both
+    /// send the same wire. A brand with neither quirk gets exactly [`request_to_openai`]'s body.
+    ///
+    /// [`request_to_openai`]: crate::openai_wire::request_to_openai
+    fn chat_body(&self, req: &ChatRequest, stream: bool) -> Value {
+        let mut body = request_to_openai_with(
+            req,
+            self.brand.max_tokens_field,
+            self.brand.reasoning_replay,
+            stream,
+        );
+        if let (Some(ladder), Some(thinking)) = (self.brand.reasoning_effort_ladder, req.thinking) {
+            // Overwrites the shared spelling the wire mapping inserted for the same canonical knob.
+            body["reasoning_effort"] = json!(ladder(thinking));
+        }
+        body
+    }
+
+    /// Classify a collected JSON body that arrived with a 2xx status but is really an error: the
+    /// brand's `base_resp` envelope ([`base_resp_error`]) when it carries one, then the OpenAI-wire
+    /// `{"error": {...}}` object ([`openai_error_frame`]). OpenRouter documents that an upstream
+    /// failure after its 200 was committed comes back as such a body, which would otherwise map to an
+    /// empty response. A successful body has no non-null top-level `error`, so this is one key lookup.
     fn envelope_error(&self, value: &Value) -> Option<ModelError> {
         if self.brand.base_resp_envelope {
-            base_resp_error(value)
-        } else {
-            None
+            if let Some(err) = base_resp_error(value) {
+                return Some(err);
+            }
         }
+        openai_error_frame(value)
     }
 
     /// The OpenAI Responses API (`POST /responses`) chat path — the mirror of [`Self::chat_completions`]
@@ -1162,7 +1244,7 @@ impl OpenAiCompatProvider {
     /// [`request_to_openai`] the live chat path uses; only the line envelope differs (OpenAI/Azure wrap
     /// it with `method`/`url`; Mistral/Together carry just `custom_id` + `body`).
     fn batch_line(&self, item: &BatchItem, cx: &ProviderCx) -> Value {
-        let body = request_to_openai(&item.request, self.brand.max_tokens_field, false);
+        let body = self.chat_body(&item.request, false);
         match self.brand.batch_flavor {
             BatchFlavor::OpenAi | BatchFlavor::Qianfan | BatchFlavor::AzureOpenAi => json!({
                 "custom_id": item.custom_id,
@@ -1404,6 +1486,30 @@ pub(crate) fn openai_batch_result_line(value: Value) -> Option<BatchResult> {
         custom_id,
         outcome: BatchOutcome::Succeeded(collect_chunks(openai_to_chunks(body.clone(), ""))),
     })
+}
+
+/// DeepSeek's `reasoning_effort` vocabulary: `none | low | high | max` (default `high`), per
+/// <https://api-docs.deepseek.com/api/create-chat-completion>. Its thinking-mode guide folds
+/// `medium` and `xhigh` into `high`, so the ladder sends that documented result directly and keeps
+/// the top rung as DeepSeek's real `max` instead of the shared mapping's `high`.
+fn deepseek_effort(thinking: Thinking) -> &'static str {
+    match thinking {
+        Thinking::Low => "low",
+        Thinking::Med | Thinking::High | Thinking::Highx => "high",
+        Thinking::Max => "max",
+    }
+}
+
+/// Z.AI's `reasoning_effort` vocabulary. GLM-5.3/5.4 accept only `low | high | max` (default
+/// `max`); GLM-5.2 documents `medium → high` and `xhigh → max`. Sending those documented targets
+/// keeps `medium` from being rejected on the newer models
+/// (<https://docs.z.ai/api-reference/llm/chat-completion>).
+fn zai_effort(thinking: Thinking) -> &'static str {
+    match thinking {
+        Thinking::Low => "low",
+        Thinking::Med | Thinking::High => "high",
+        Thinking::Highx | Thinking::Max => "max",
+    }
 }
 
 /// Drop the models a brand's listing marks inactive ([`Brand::filter_inactive_models`]). Groq keeps a
@@ -2555,11 +2661,12 @@ mod tests {
         let url = p.build_url(&ProviderCx::default(), "glm-4.6");
         assert_eq!(url, "https://api.z.ai/api/paas/v4/chat/completions");
         let models = p.models(&ProviderCx::default()).await.unwrap();
-        assert_eq!(models.len(), 20);
+        assert_eq!(models.len(), 24);
         assert!(models
             .iter()
             .any(|model| model.id == "autoglm-phone-multilingual"));
-        assert!(!models.iter().any(|model| model.id == "glm-5.3"));
+        assert!(models.iter().any(|model| model.id == "glm-5.4"));
+        assert!(models.iter().any(|model| model.id == "glm-5.3"));
         assert!(!models.iter().any(|model| model.id == "glm-ocr"));
         assert!(models
             .iter()
@@ -2613,7 +2720,15 @@ mod tests {
                 .iter()
                 .map(|model| model.id.as_str())
                 .collect::<Vec<_>>(),
-            ["glm-5.3", "glm-5-turbo", "glm-4.7", "glm-5.2", "glm-5.1"]
+            [
+                "glm-5.4",
+                "glm-5.3",
+                "glm-5.3-flash",
+                "glm-5-turbo",
+                "glm-4.7",
+                "glm-5.2",
+                "glm-5.1"
+            ]
         );
         assert!(models
             .iter()
@@ -2701,27 +2816,33 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn perplexity_sonar_lists_its_documented_chat_models() {
-        let provider =
-            OpenAiCompatProvider::for_kind("perplexity", &crate::transport::Transports::fake())
-                .unwrap();
-        let models = provider.models(&ProviderCx::default()).await.unwrap();
+    #[test]
+    fn perplexity_targets_the_agent_api_responses_alias_and_live_catalog() {
+        // Sonar Chat Completions retired on 2026-09-27; the Agent API answers the OpenAI Responses
+        // alias at /v1/responses and lists models at /v1/models.
+        let brand = Brand::for_kind("perplexity").unwrap();
+        assert_eq!(brand.chat_api, ChatApi::Responses);
+        assert_eq!(brand.responses_flavor, ResponsesFlavor::OpenAi);
+        assert!(brand.models_api);
+        assert!(brand.documented_models.is_none());
+        let p = OpenAiCompatProvider::for_kind("perplexity", &crate::transport::Transports::fake())
+            .unwrap();
+        let cx = ProviderCx::default();
         assert_eq!(
-            models
-                .iter()
-                .map(|model| model.id.as_str())
-                .collect::<Vec<_>>(),
-            [
-                "sonar",
-                "sonar-pro",
-                "sonar-reasoning-pro",
-                "sonar-deep-research"
-            ]
+            p.responses_url(&cx),
+            "https://api.perplexity.ai/v1/responses"
         );
-        assert!(models
-            .iter()
-            .all(|model| model.modality == Some(Modality::Llm)));
+        assert_eq!(p.models_url(&cx), "https://api.perplexity.ai/v1/models");
+        // An operator still on the legacy surface pins both back.
+        let legacy = ProviderCx {
+            endpoint: Some("https://api.perplexity.ai".into()),
+            settings: serde_json::from_value(json!({ "chat_api": "completions" })).unwrap(),
+            ..Default::default()
+        };
+        assert_eq!(
+            p.build_url(&legacy, "sonar"),
+            "https://api.perplexity.ai/chat/completions"
+        );
     }
 
     #[test]
@@ -2960,8 +3081,17 @@ mod tests {
 
     #[test]
     fn openai_defaults_to_responses_others_to_completions() {
-        // OpenAI, Meta, and xAI document the Responses API as their primary chat surface — brand default.
-        for kind in ["openai", "meta", "meta-ai", "muse", "xai", "grok"] {
+        // OpenAI, Meta, xAI, and Perplexity (Agent API) document the Responses API as their primary
+        // chat surface — brand default.
+        for kind in [
+            "openai",
+            "meta",
+            "meta-ai",
+            "muse",
+            "xai",
+            "grok",
+            "perplexity",
+        ] {
             assert_eq!(
                 Brand::for_kind(kind).unwrap().chat_api,
                 ChatApi::Responses,
@@ -3264,6 +3394,207 @@ mod tests {
             openai.chat(req, &cx).await,
             Err(ModelError::Unsupported(message))
                 if message.contains("chat_with_audio_input_api")
+        ));
+    }
+
+    fn reasoning_tool_turn(thinking: Option<Thinking>) -> ChatRequest {
+        use llmleaf_model::{ContentPart, Message, Role, ToolCall};
+        let assistant = Message {
+            role: Role::Assistant,
+            content: vec![
+                ContentPart::Thinking {
+                    thinking: "check the ".into(),
+                    signature: None,
+                },
+                ContentPart::Thinking {
+                    thinking: "weather".into(),
+                    signature: None,
+                },
+                ContentPart::Text {
+                    text: "Looking it up.".into(),
+                },
+            ],
+            tool_calls: vec![ToolCall {
+                id: "call_1".into(),
+                name: "weather".into(),
+                arguments: "{}".into(),
+            }],
+            tool_call_id: None,
+            name: None,
+        };
+        let tool_only = Message {
+            role: Role::Assistant,
+            content: vec![ContentPart::Thinking {
+                thinking: "again".into(),
+                signature: None,
+            }],
+            tool_calls: vec![ToolCall {
+                id: "call_2".into(),
+                name: "weather".into(),
+                arguments: "{}".into(),
+            }],
+            tool_call_id: None,
+            name: None,
+        };
+        let mut result = Message::text(Role::Tool, "sunny");
+        result.tool_call_id = Some("call_1".into());
+        ChatRequest {
+            model: "m".into(),
+            messages: vec![
+                Message::text(Role::User, "weather?"),
+                assistant,
+                result,
+                tool_only,
+                Message::text(Role::Assistant, "plain"),
+            ],
+            max_tokens: None,
+            temperature: None,
+            top_p: None,
+            stop: vec![],
+            stream: false,
+            tools: vec![],
+            tool_choice: None,
+            thinking,
+            extra: Default::default(),
+        }
+    }
+
+    #[test]
+    fn thinking_vendors_get_reasoning_content_back_on_assistant_turns() {
+        // DeepSeek/Kimi answer 400 on a tool-loop turn whose assistant message lacks the
+        // `reasoning_content` they returned; Z.AI's Preserved Thinking replays it the same way. The
+        // brand row picks the policy; the shared wire mapping applies it.
+        let req = reasoning_tool_turn(None);
+        for kind in ["deepseek", "moonshot", "kimi-coding", "zai", "zai-coding"] {
+            let p = OpenAiCompatProvider::for_kind(kind, &crate::transport::Transports::fake())
+                .unwrap();
+            let body = p.chat_body(&req, true);
+            let msgs = body["messages"].as_array().unwrap();
+            assert_eq!(msgs[1]["reasoning_content"], "check the weather", "{kind}");
+            // The remaining single text part is the plain string the vendor itself returns.
+            assert_eq!(msgs[1]["content"], "Looking it up.", "{kind}");
+            assert_eq!(msgs[1]["tool_calls"][0]["id"], "call_1", "{kind}");
+            // A reasoning-only tool-call turn carries null content, not an empty parts array.
+            assert_eq!(msgs[3]["reasoning_content"], "again", "{kind}");
+            assert!(msgs[3]["content"].is_null(), "{kind}");
+            // Turns without thinking are untouched.
+            assert!(msgs[0].get("reasoning_content").is_none(), "{kind}");
+            assert!(msgs[2].get("reasoning_content").is_none(), "{kind}");
+            assert_eq!(
+                msgs[4],
+                json!({ "role": "assistant", "content": "plain" }),
+                "{kind}"
+            );
+        }
+        // OpenRouter replays its structured `reasoning_details` instead.
+        let p = OpenAiCompatProvider::for_kind("openrouter", &crate::transport::Transports::fake())
+            .unwrap();
+        let body = p.chat_body(&req, false);
+        assert_eq!(body["messages"][1]["reasoning"], "check the weather");
+        assert_eq!(
+            body["messages"][1]["reasoning_details"][0]["type"],
+            "reasoning.text"
+        );
+        assert!(body["messages"][1].get("reasoning_content").is_none());
+        // Everyone else keeps the shared mapping, which has no field for open reasoning.
+        for kind in ["openai", "groq", "mistral", "together", "cerebras"] {
+            let p = OpenAiCompatProvider::for_kind(kind, &crate::transport::Transports::fake())
+                .unwrap();
+            let body = p.chat_body(&req, false);
+            assert_eq!(
+                body,
+                crate::openai_wire::request_to_openai(&req, p.brand.max_tokens_field, false),
+                "{kind}"
+            );
+            assert!(
+                body["messages"][1].get("reasoning_content").is_none(),
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn batch_lines_replay_reasoning_content_too() {
+        let item = BatchItem {
+            custom_id: "x".into(),
+            request: reasoning_tool_turn(None),
+        };
+        let line =
+            OpenAiCompatProvider::for_kind("moonshot", &crate::transport::Transports::fake())
+                .unwrap()
+                .batch_line(&item, &ProviderCx::default());
+        assert_eq!(
+            line["body"]["messages"][1]["reasoning_content"],
+            "check the weather"
+        );
+    }
+
+    #[test]
+    fn vendor_effort_ladders_send_only_documented_values() {
+        let effort = |kind: &str, t: Thinking| {
+            let p = OpenAiCompatProvider::for_kind(kind, &crate::transport::Transports::fake())
+                .unwrap();
+            p.chat_body(&reasoning_tool_turn(Some(t)), false)["reasoning_effort"].clone()
+        };
+        // DeepSeek: none | low | high | max.
+        assert_eq!(effort("deepseek", Thinking::Low), "low");
+        assert_eq!(effort("deepseek", Thinking::Med), "high");
+        assert_eq!(effort("deepseek", Thinking::Highx), "high");
+        assert_eq!(effort("deepseek", Thinking::Max), "max");
+        // Z.AI GLM-5.3/5.4: low | high | max.
+        for kind in ["zai", "zai-coding"] {
+            assert_eq!(effort(kind, Thinking::Low), "low");
+            assert_eq!(effort(kind, Thinking::Med), "high");
+            assert_eq!(effort(kind, Thinking::High), "high");
+            assert_eq!(effort(kind, Thinking::Highx), "max");
+            assert_eq!(effort(kind, Thinking::Max), "max");
+        }
+        // The shared OpenAI vocabulary is unchanged elsewhere.
+        assert_eq!(effort("groq", Thinking::Med), "medium");
+        assert_eq!(effort("mistral", Thinking::Max), "high");
+        // No canonical thinking → no ladder output (a consumer's own `reasoning_effort` in `extra` is
+        // left exactly as sent).
+        let mut req = reasoning_tool_turn(None);
+        req.extra.insert("reasoning_effort".into(), json!("none"));
+        let p = OpenAiCompatProvider::for_kind("deepseek", &crate::transport::Transports::fake())
+            .unwrap();
+        assert_eq!(p.chat_body(&req, false)["reasoning_effort"], "none");
+    }
+
+    #[tokio::test]
+    async fn collected_200_error_body_surfaces_as_upstream_error() {
+        use crate::fake::{FakeHttpTransport, FakeRealtimeTransport, FakeResponse};
+        let http = FakeHttpTransport::new(|_| {
+            Ok(FakeResponse::ok_json(&json!({
+                "error": { "code": 429, "message": "Provider returned error" }
+            })))
+        });
+        let transports = crate::transport::Transports {
+            http: Arc::new(http),
+            realtime: Arc::new(FakeRealtimeTransport::scripted(Vec::new())),
+        };
+        let p = OpenAiCompatProvider::for_kind("openrouter", &transports).unwrap();
+        let cx = ProviderCx {
+            settings: serde_json::from_value(json!({ "upstream_streaming": "never" })).unwrap(),
+            ..Default::default()
+        };
+        let err = match p.chat(reasoning_tool_turn(None), &cx).await {
+            Err(e) => e,
+            Ok(_) => panic!("a 200 {{error}} body must not become an empty response"),
+        };
+        assert!(
+            matches!(err, ModelError::Upstream { status: 429, .. }),
+            "{err:?}"
+        );
+        // A normal body, and MiniMax's envelope, keep their existing classification.
+        assert!(p
+            .envelope_error(&json!({ "choices": [], "error": null }))
+            .is_none());
+        let mm = OpenAiCompatProvider::for_kind("minimax", &crate::transport::Transports::fake())
+            .unwrap();
+        assert!(matches!(
+            mm.envelope_error(&json!({ "base_resp": { "status_code": 1004, "status_msg": "x" } })),
+            Some(ModelError::Upstream { status: 401, .. })
         ));
     }
 }

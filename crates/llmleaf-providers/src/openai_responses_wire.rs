@@ -224,9 +224,12 @@ fn input_part(p: &ContentPart) -> Option<Value> {
             // NOTE: `image_url` is a plain STRING in the Responses dialect, not the chat wire's nested
             // `{ "url": … }` object.
             o.insert("image_url".into(), json!(url));
-            if let Some(d) = detail {
-                o.insert("detail".into(), json!(d));
-            }
+            // `detail` is a REQUIRED field of the Responses `input_image` part (OpenAI's
+            // `InputImageContent` and OpenRouter's `InputImage` schemas both list it under
+            // `required`), unlike the chat wire where it is optional. When the consumer named none,
+            // send `auto`: the value both upstreams document as the default, so the model sees exactly
+            // what an omitted detail means on the chat wire (principle 7: no behavior change).
+            o.insert("detail".into(), json!(detail.as_deref().unwrap_or("auto")));
             Some(Value::Object(o))
         }
         // The Responses request schema has no input_audio part. `needs_chat_completions` routes any
@@ -266,7 +269,11 @@ fn push_assistant_items(msg: &Message, out: &mut Vec<Value>, flavor: ResponsesFl
             // across turns. Groq models no encrypted reasoning (and never emits one to round-trip), so
             // the block has no request representation there and is dropped like open thinking is on
             // stock OpenAI.
-            ContentPart::RedactedThinking { data } if flavor.models_encrypted_reasoning() => {
+            // A Gemini thought signature (after a fallback away from Gemini) is not OpenAI's encrypted
+            // reasoning, and the upstream would reject it as undecryptable; it is left out.
+            ContentPart::RedactedThinking { data }
+                if flavor.models_encrypted_reasoning() && !crate::is_gemini_signature(data) =>
+            {
                 out.push(json!({ "type": "reasoning", "summary": [], "encrypted_content": data }));
             }
             // (b) Open `Thinking` text/signature is flavor-gated. Stock OpenAI has NO request
@@ -298,13 +305,19 @@ fn push_assistant_items(msg: &Message, out: &mut Vec<Value>, flavor: ResponsesFl
             _ => {}
         }
     }
-    // (c) The visible answer, if any, as a `message` item of `output_text` parts.
+    // (c) The visible answer, if any, as an assistant *input* message with plain-string content
+    // (the `EasyInputMessage` shape). The alternative — a `message` item of `output_text` parts — is
+    // the *output*-message schema, which requires the upstream's own item `id`: OpenAI's
+    // `OutputMessage` lists `id` and `status` as required, and OpenRouter documents that "the `id`
+    // and `status` fields are required for any `assistant` role messages" of that shape. The canonical
+    // model keeps no upstream item ids to send. The string form needs none, is valid on every
+    // Responses flavor, and carries the same text.
     let text = msg.text_content();
     if !text.is_empty() {
         out.push(json!({
             "type": "message",
             "role": "assistant",
-            "content": [{ "type": "output_text", "text": text }],
+            "content": text,
         }));
     }
     // (d) Each tool call as a `function_call` item.
@@ -344,7 +357,8 @@ const CHAT_ONLY_EXTRA_KEYS: &[&str] = &[
     "functions",
     "function_call",
     "web_search_options",
-    "stream_options",
+    // `stream_options` is NOT listed: it exists on both wires, so it is judged by its contents in
+    // [`is_chat_only_extra`].
     "stop",
     "max_completion_tokens",
     "verbosity",
@@ -355,19 +369,45 @@ const CHAT_ONLY_EXTRA_KEYS: &[&str] = &[
     "search_settings",
 ];
 
+/// OpenAI's floor for `max_output_tokens`: the `CreateResponse` schema declares `minimum: 16`, and
+/// a smaller value is rejected with a 400 (`Invalid 'max_output_tokens': integer below minimum
+/// value`). Chat Completions has no such floor, and tiny caps are common (`max_tokens: 1` health
+/// probes and classifiers).
+const RESPONSES_MIN_MAX_OUTPUT_TOKENS: u32 = 16;
+
 /// Whether this request uses chat-completions-only vocabulary the Responses endpoint rejects — a
-/// non-empty canonical `stop`, or any `extra` key in [`CHAT_ONLY_EXTRA_KEYS`].
+/// non-empty canonical `stop`, inline audio, a `max_tokens` below the Responses floor
+/// ([`RESPONSES_MIN_MAX_OUTPUT_TOKENS`]), or any `extra` key in [`CHAT_ONLY_EXTRA_KEYS`].
 ///
 /// This is the per-request "use another endpoint" downgrade: a Responses-mode provider that sees such a
 /// request serves it over `/chat/completions` instead, transparently, rather than dropping the field
 /// (principle 7: no silent dropping of consumer fields — the request is served where its fields are legal).
+/// A sub-floor `max_tokens` is never raised to the floor: that would let the model write more than the
+/// consumer allowed.
 pub fn needs_chat_completions(req: &ChatRequest) -> bool {
     !req.stop.is_empty()
         || req.has_input_audio()
         || req
-            .extra
-            .keys()
-            .any(|k| CHAT_ONLY_EXTRA_KEYS.contains(&k.as_str()))
+            .max_tokens
+            .is_some_and(|n| n < RESPONSES_MIN_MAX_OUTPUT_TOKENS)
+        || req.extra.iter().any(|(k, v)| is_chat_only_extra(k, v))
+}
+
+/// Whether one `extra` field is chat-completions-only. `stream_options` exists on BOTH wires with
+/// different vocabularies: the Responses `ResponseStreamOptions` models only `include_obfuscation`,
+/// while chat's `include_usage` is rejected there. So only a `stream_options` carrying anything else
+/// forces the downgrade — a Responses consumer sending `{ "include_obfuscation": false }` stays on
+/// Responses (downgrading it would lose its encrypted reasoning, or fail outright when the request
+/// [`requires_responses`]).
+fn is_chat_only_extra(key: &str, value: &Value) -> bool {
+    if key == "stream_options" {
+        return match value {
+            Value::Object(o) => o.keys().any(|k| k != "include_obfuscation"),
+            Value::Null => false,
+            _ => true,
+        };
+    }
+    CHAT_ONLY_EXTRA_KEYS.contains(&key)
 }
 
 /// Whether this request depends on Responses-only conversation state and therefore must never be
@@ -389,9 +429,10 @@ pub fn requires_responses(req: &ChatRequest) -> bool {
 }
 
 /// A Responses `usage` object → canonical [`Usage`]. `input_tokens`/`output_tokens` are the Responses
-/// dialect's names for prompt/completion; cache hits live under `input_tokens_details.cached_tokens`;
-/// `cost` is OpenRouter's upstream-reported USD price (absent on stock OpenAI). All relayed, never
-/// computed (principle 5); there is no client-driven cache write, so creation is 0.
+/// dialect's names for prompt/completion; cache hits live under `input_tokens_details.cached_tokens` and
+/// cache writes under `input_tokens_details.cache_write_tokens` (both required members of OpenAI's
+/// `ResponseUsage` schema; 0 when an upstream omits them); `cost` is OpenRouter's upstream-reported
+/// USD price (absent on stock OpenAI). All relayed, never computed (principle 5).
 fn responses_usage(usage: &Value) -> Usage {
     Usage {
         prompt_tokens: usage
@@ -412,7 +453,11 @@ fn responses_usage(usage: &Value) -> Usage {
             .and_then(|d| d.get("cached_tokens"))
             .and_then(Value::as_u64)
             .unwrap_or(0),
-        cache_creation_tokens: 0,
+        cache_creation_tokens: usage
+            .get("input_tokens_details")
+            .and_then(|d| d.get("cache_write_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
     }
 }
 
@@ -711,8 +756,9 @@ pub struct ResponsesSseState {
     fallback_model: String,
     /// Guards the single opening [`StreamChunk::Start`].
     seen_start: bool,
-    /// Output-item id (of a `function_call`) → its canonical tool-call index.
-    call_indices: HashMap<String, u32>,
+    /// Output-item id (of a `function_call`) → its canonical tool-call index, and whether any of its
+    /// argument text has been emitted yet (see [`flush_whole_arguments`]).
+    call_indices: HashMap<String, (u32, bool)>,
     /// Next canonical tool-call index to assign.
     next_call_index: u32,
     /// Whether any `function_call` output item was seen (drives the `completed` → `ToolCalls` finish).
@@ -777,40 +823,23 @@ pub fn openai_responses_event_to_canonical(
             st.seen_start = true;
         }
         "response.output_item.added" => {
-            let item = value.get("item");
-            if item.and_then(|i| i.get("type")).and_then(Value::as_str) == Some("function_call") {
-                st.saw_function_call = true;
-                let idx = st.next_call_index;
-                st.next_call_index += 1;
-                // Register the output-item id so the later `function_call_arguments.delta` events resolve
-                // to this same canonical call index.
-                if let Some(item_id) = item.and_then(|i| i.get("id")).and_then(Value::as_str) {
-                    st.call_indices.insert(item_id.to_string(), idx);
-                }
-                out.push(StreamChunk::ToolCall {
-                    index: 0,
-                    call: ToolCallDelta {
-                        index: idx,
-                        id: item
-                            .and_then(|i| i.get("call_id"))
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                        name: item
-                            .and_then(|i| i.get("name"))
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                        arguments: None,
-                    },
-                });
+            if let Some(item) = value.get("item").filter(|i| is_function_call(i)) {
+                out.push(open_function_call(item, st));
             }
         }
         "response.function_call_arguments.delta" => {
             if let Some(delta) = value.get("delta").and_then(Value::as_str) {
-                let index = value
+                let index = match value
                     .get("item_id")
                     .and_then(Value::as_str)
-                    .and_then(|id| st.call_indices.get(id).copied())
-                    .unwrap_or(0);
+                    .and_then(|id| st.call_indices.get_mut(id))
+                {
+                    Some((index, streamed)) => {
+                        *streamed = true;
+                        *index
+                    }
+                    None => 0,
+                };
                 out.push(StreamChunk::ToolCall {
                     index: 0,
                     call: ToolCallDelta {
@@ -836,6 +865,35 @@ pub fn openai_responses_event_to_canonical(
                     index: 0,
                     delta: delta.to_string(),
                 });
+            }
+        }
+        // The whole argument string. Only emitted when no delta carried any of it (see
+        // [`flush_whole_arguments`]); otherwise it duplicates what already streamed.
+        "response.function_call_arguments.done" => {
+            if let (Some(item_id), Some(args)) = (
+                value.get("item_id").and_then(Value::as_str),
+                value.get("arguments").and_then(Value::as_str),
+            ) {
+                out.extend(flush_whole_arguments(st, item_id, args));
+            }
+        }
+        "response.output_item.done" if value.get("item").is_some_and(is_function_call) => {
+            let item = &value["item"];
+            match item.get("id").and_then(Value::as_str) {
+                // Opened by `output_item.added`: only arguments that never streamed are still owed.
+                Some(item_id) if st.call_indices.contains_key(item_id) => {
+                    let args = item.get("arguments").and_then(Value::as_str).unwrap_or("");
+                    out.extend(flush_whole_arguments(st, item_id, args));
+                }
+                // Never opened: an upstream that reports the call only once, complete. Emit it whole.
+                Some(_) => out.push(open_function_call(item, st)),
+                // No id to correlate with an earlier `added` — emitting could duplicate the call.
+                None => {}
+            }
+            if st.preserve_order {
+                if let Some(message) = output_item_as_message(item) {
+                    out.push(StreamChunk::OutputItem { index: 0, message });
+                }
             }
         }
         "response.output_item.done" => {
@@ -918,6 +976,67 @@ pub fn openai_responses_event_to_canonical(
     out
 }
 
+fn is_function_call(item: &Value) -> bool {
+    item.get("type").and_then(Value::as_str) == Some("function_call")
+}
+
+/// Open a new canonical tool call for a `function_call` output item: assign the next call index,
+/// register the item id so later argument events resolve to it, and emit its id/name — plus any
+/// argument text the item already carries (an upstream may send it whole on `output_item.added`, or
+/// report the call only once on `output_item.done`; dropping it would lose the call's arguments).
+fn open_function_call(item: &Value, st: &mut ResponsesSseState) -> StreamChunk {
+    st.saw_function_call = true;
+    let idx = st.next_call_index;
+    st.next_call_index += 1;
+    let arguments = item
+        .get("arguments")
+        .and_then(Value::as_str)
+        .filter(|a| !a.is_empty())
+        .map(str::to_owned);
+    if let Some(item_id) = item.get("id").and_then(Value::as_str) {
+        st.call_indices
+            .insert(item_id.to_string(), (idx, arguments.is_some()));
+    }
+    StreamChunk::ToolCall {
+        index: 0,
+        call: ToolCallDelta {
+            index: idx,
+            id: item
+                .get("call_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            name: item.get("name").and_then(Value::as_str).map(str::to_owned),
+            arguments,
+        },
+    }
+}
+
+/// The complete argument string of an already-opened call (from `function_call_arguments.done` or the
+/// finished `output_item.done`), emitted ONLY when no `function_call_arguments.delta` carried any of
+/// it. OpenAI streams arguments as deltas, but not every upstream on this wire does; this keeps a call
+/// whose arguments arrive only whole from reaching the consumer with empty arguments, without ever
+/// duplicating text that did stream.
+fn flush_whole_arguments(
+    st: &mut ResponsesSseState,
+    item_id: &str,
+    args: &str,
+) -> Option<StreamChunk> {
+    let (index, streamed) = st.call_indices.get_mut(item_id)?;
+    if *streamed || args.is_empty() {
+        return None;
+    }
+    *streamed = true;
+    Some(StreamChunk::ToolCall {
+        index: 0,
+        call: ToolCallDelta {
+            index: *index,
+            id: None,
+            name: None,
+            arguments: Some(args.to_owned()),
+        },
+    })
+}
+
 /// Stream an OpenAI **Responses** SSE response into canonical chunks — the Responses mirror of
 /// [`crate::openai_wire::openai_sse_to_stream`]. It owns the rolling SSE buffer, rejoins each `data:`
 /// frame via [`crate::openai_wire::sse_payloads`] (a frame split across TCP reads is stitched back
@@ -956,8 +1075,12 @@ pub fn openai_responses_sse_to_stream(
                         // A mid-stream `error` event is an upstream failure, not a parse failure —
                         // surface it the way `crate::ollama` surfaces its inline stream error.
                         if v.get("type").and_then(Value::as_str) == Some("error") {
+                            // OpenAI's `ResponseErrorEvent` puts `message` at the top level; some
+                            // compatible upstreams nest it as `error.message` (their HTTP error body
+                            // shape). Read either before falling back to the raw event.
                             let message = v
                                 .get("message")
+                                .or_else(|| v.get("error").and_then(|e| e.get("message")))
                                 .and_then(Value::as_str)
                                 .map(str::to_string)
                                 .unwrap_or_else(|| v.to_string());
@@ -1250,12 +1373,13 @@ mod tests {
             input[1],
             json!({ "type": "reasoning", "summary": [], "encrypted_content": "ENC1" })
         );
+        // The assistant text uses the id-free input-message shape (plain string content).
         assert_eq!(
             input[2],
             json!({
                 "type": "message",
                 "role": "assistant",
-                "content": [{ "type": "output_text", "text": "let me check" }]
+                "content": "let me check"
             })
         );
         assert_eq!(
@@ -1706,5 +1830,149 @@ mod tests {
             }
         ));
         assert!(st.is_finished());
+    }
+
+    #[test]
+    fn image_without_detail_sends_the_documented_auto_default() {
+        // `detail` is required on the Responses `input_image` part; absent on the canonical part, the
+        // documented default goes out instead of an omitted field.
+        let mut req = user_req("x");
+        req.messages[0].content = vec![ContentPart::ImageUrl {
+            url: "data:image/png;base64,AAAA".into(),
+            detail: None,
+        }];
+        let wire = request_to_openai_responses(&req, false, ResponsesFlavor::OpenAi);
+        assert_eq!(
+            wire["input"][0]["content"][0],
+            json!({ "type": "input_image", "image_url": "data:image/png;base64,AAAA", "detail": "auto" })
+        );
+    }
+
+    #[test]
+    fn assistant_text_uses_the_id_free_input_message_shape_on_every_flavor() {
+        let mut req = user_req("go");
+        req.messages = vec![
+            Message::text(Role::User, "hi"),
+            Message::text(Role::Assistant, "hello"),
+            Message::text(Role::User, "again"),
+        ];
+        for flavor in [
+            ResponsesFlavor::OpenAi,
+            ResponsesFlavor::OpenRouter,
+            ResponsesFlavor::Groq,
+            ResponsesFlavor::Llmleaf,
+        ] {
+            let wire = request_to_openai_responses(&req, false, flavor);
+            assert_eq!(
+                wire["input"][1],
+                json!({ "type": "message", "role": "assistant", "content": "hello" }),
+                "{flavor:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sub_floor_max_tokens_downgrades_instead_of_being_raised() {
+        // OpenAI rejects `max_output_tokens` < 16; the request goes to chat completions with its cap
+        // untouched rather than being sent (400) or silently raised.
+        let mut req = user_req("ping");
+        req.max_tokens = Some(1);
+        assert!(needs_chat_completions(&req));
+        req.max_tokens = Some(15);
+        assert!(needs_chat_completions(&req));
+        req.max_tokens = Some(16);
+        assert!(!needs_chat_completions(&req));
+        req.max_tokens = None;
+        assert!(!needs_chat_completions(&req));
+    }
+
+    #[test]
+    fn stream_options_downgrades_only_for_chat_vocabulary() {
+        let with = |v: Value| {
+            let mut req = user_req("hi");
+            req.extra.insert("stream_options".into(), v);
+            needs_chat_completions(&req)
+        };
+        // Chat's `include_usage` has no Responses meaning → chat completions.
+        assert!(with(json!({ "include_usage": true })));
+        assert!(with(
+            json!({ "include_usage": true, "include_obfuscation": false })
+        ));
+        // The Responses-native option (and an empty/null object) stays on Responses.
+        assert!(!with(json!({ "include_obfuscation": false })));
+        assert!(!with(json!({})));
+        assert!(!with(Value::Null));
+    }
+
+    #[test]
+    fn usage_relays_cache_reads_and_writes() {
+        let u = responses_usage(&json!({
+            "input_tokens": 100, "output_tokens": 5, "total_tokens": 105,
+            "input_tokens_details": { "cached_tokens": 60, "cache_write_tokens": 30 },
+            "output_tokens_details": { "reasoning_tokens": 2 }
+        }));
+        assert_eq!(u.prompt_tokens, 100);
+        assert_eq!(u.cache_read_tokens, 60);
+        assert_eq!(u.cache_creation_tokens, 30);
+        // Absent details stay zero.
+        let u =
+            responses_usage(&json!({ "input_tokens": 1, "output_tokens": 1, "total_tokens": 2 }));
+        assert_eq!(u.cache_creation_tokens, 0);
+    }
+
+    /// Every tool-call argument string emitted for call `index`, concatenated.
+    fn args_for(chunks: &[StreamChunk], index: u32) -> String {
+        chunks
+            .iter()
+            .filter_map(|c| match c {
+                StreamChunk::ToolCall { call, .. } if call.index == index => call.arguments.clone(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sse_whole_arguments_are_emitted_once_when_no_delta_streams_them() {
+        let mut st = ResponsesSseState::new("m".into());
+        let mut all = Vec::new();
+        let mut feed = |v: Value| all.extend(openai_responses_event_to_canonical(&v, &mut st));
+        let call = |id: &str, name: &str, args: &str| json!({ "type": "function_call", "id": id, "call_id": format!("call_{id}"), "name": name, "arguments": args });
+        // Call 0: arguments arrive only whole, on `function_call_arguments.done` and again on
+        // `output_item.done` — emitted exactly once.
+        feed(json!({ "type": "response.output_item.added", "item": call("a", "f", "") }));
+        feed(
+            json!({ "type": "response.function_call_arguments.done", "item_id": "a", "arguments": "{\"a\":1}" }),
+        );
+        feed(json!({ "type": "response.output_item.done", "item": call("a", "f", "{\"a\":1}") }));
+        // Call 1: streamed as deltas — the whole string on `done` must not repeat them.
+        feed(json!({ "type": "response.output_item.added", "item": call("b", "g", "") }));
+        feed(
+            json!({ "type": "response.function_call_arguments.delta", "item_id": "b", "delta": "{}" }),
+        );
+        feed(
+            json!({ "type": "response.function_call_arguments.done", "item_id": "b", "arguments": "{}" }),
+        );
+        feed(json!({ "type": "response.output_item.done", "item": call("b", "g", "{}") }));
+        // Call 2: reported only once, complete, on `output_item.done` (no `added`).
+        feed(json!({ "type": "response.output_item.done", "item": call("c", "h", "{\"c\":3}") }));
+        // Call 3: arguments already whole on `output_item.added`.
+        feed(json!({ "type": "response.output_item.added", "item": call("d", "k", "{\"d\":4}") }));
+        feed(json!({ "type": "response.output_item.done", "item": call("d", "k", "{\"d\":4}") }));
+        feed(json!({ "type": "response.completed", "response": { "status": "completed" } }));
+
+        assert_eq!(args_for(&all, 0), "{\"a\":1}");
+        assert_eq!(args_for(&all, 1), "{}");
+        assert_eq!(args_for(&all, 2), "{\"c\":3}");
+        assert_eq!(args_for(&all, 3), "{\"d\":4}");
+        // Call 2 opened with its id and name.
+        assert!(all.iter().any(|c| matches!(c, StreamChunk::ToolCall { call, .. }
+            if call.index == 2 && call.id.as_deref() == Some("call_c") && call.name.as_deref() == Some("h"))));
+        assert!(matches!(
+            all.last(),
+            Some(StreamChunk::Finish {
+                reason: FinishReason::ToolCalls,
+                ..
+            })
+        ));
     }
 }

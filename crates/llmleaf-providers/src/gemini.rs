@@ -3,6 +3,32 @@
 //! Distinct dialect: turns are `contents` with `parts`, roles are `user`/`model` (no system role —
 //! system text goes in `systemInstruction`), sampling lives under `generationConfig`, and the key is
 //! sent in the `x-goog-api-key` header. All mapped here.
+//!
+//! The documented mappings that are not one-to-one (principle 7):
+//! - **Tool results.** Every run of consecutive tool messages becomes ONE `user` content holding one
+//!   `functionResponse` part per result: Gemini answers parallel calls only that way (interleaving
+//!   calls and responses is a 400). `functionResponse.name` is required, but OpenAI-dialect tool
+//!   results carry only `tool_call_id`, so the name is taken from the assistant call with that id.
+//!   Call and result ids are echoed as `functionCall.id` / `functionResponse.id`.
+//! - **Thought signatures.** Gemini returns an opaque `thoughtSignature` on response parts and Gemini
+//!   3+ rejects (400) a request whose current-turn function calls lack theirs. Each signature leaves as
+//!   a [`StreamChunk::RedactedThinking`] whose data is [`SIGNATURE_TAG`], the part it came from
+//!   (`fcN` = N-th function call, `part` = a non-call part) and the signature; every consumer surface
+//!   replays redacted reasoning (Anthropic `redacted_thinking`, Responses `encrypted_content`). On
+//!   the way back the signature is re-attached to that part. Untagged reasoning (another provider's)
+//!   is dropped. A function call that arrives with no signature (a client that does not replay
+//!   reasoning, or history from another model) gets Google's documented placeholder
+//!   [`SKIP_SIGNATURE_VALIDATION`], except on models known to predate Gemini 3.
+//! - **Thinking.** The canonical ladder becomes `thinkingLevel` on Gemini 3 and later (a level is a
+//!   400 on 2.x) and a `thinkingBudget` otherwise. The OpenAI Responses `reasoning` object and the
+//!   Anthropic `thinking` / `output_config.effort` fields map the same way; a requested reasoning
+//!   summary or visible Anthropic thinking sets `includeThoughts`, and `thought: true` parts come
+//!   back as [`StreamChunk::Thinking`], never as answer text.
+//! - **Other consumer fields.** Gemini rejects unknown request fields (`400 Invalid JSON payload
+//!   received. Unknown name`), so the consumer-dialect fields in [`MAPPED_EXTRA`] are mapped onto
+//!   `generationConfig` and those in [`DROPPED_EXTRA`], which have no Gemini meaning, are consumed
+//!   here. Everything else in `extra` (Gemini-native fields such as `safetySettings` or
+//!   `cachedContent`) is forwarded verbatim, and a native `generationConfig` wins key by key.
 
 use async_trait::async_trait;
 use futures::stream;
@@ -10,7 +36,7 @@ use llmleaf_model::{
     collect_chunks, BatchCounts, BatchHandle, BatchOutcome, BatchResult, BatchResultStream,
     BatchSpec, BatchStatus, ChatRequest, ContentPart, Embedding, EmbeddingRequest,
     EmbeddingResponse, FinishReason, Message, Modality, ModelError, ModelInfo, ResponseStream,
-    Role, StreamChunk, ToolCallDelta, ToolChoice, Usage,
+    Role, StreamChunk, Thinking, ToolCall, ToolCallDelta, ToolChoice, ToolDef, Usage,
 };
 use llmleaf_provider::{Provider, ProviderCx};
 use serde_json::{json, Map, Value};
@@ -68,7 +94,9 @@ impl Provider for GeminiProvider {
         for _ in 0..100 {
             let mut url = format!("{base}/models?pageSize=1000");
             if let Some(tok) = &page_token {
-                url.push_str(&format!("&pageToken={tok}"));
+                // Page tokens are opaque and may hold `+`, `/` or `=`; unescaped they corrupt the query.
+                url.push_str("&pageToken=");
+                url.push_str(&query_escape(tok));
             }
             let req = self.auth(HttpRequest::get(&url), cx);
             let value = post_json(&*self.http, req).await?;
@@ -84,7 +112,7 @@ impl Provider for GeminiProvider {
     }
 
     async fn chat(&self, req: ChatRequest, cx: &ProviderCx) -> Result<ResponseStream, ModelError> {
-        ensure_audio_input_supported(&req, self.name())?;
+        ensure_supported(&req, self.name())?;
         let endpoint = cx
             .endpoint
             .as_deref()
@@ -155,7 +183,7 @@ impl Provider for GeminiProvider {
         cx: &ProviderCx,
     ) -> Result<BatchHandle, ModelError> {
         for item in &req.items {
-            ensure_audio_input_supported(&item.request, self.name())?;
+            ensure_supported(&item.request, self.name())?;
         }
         let model = req
             .items
@@ -163,19 +191,7 @@ impl Provider for GeminiProvider {
             .map(|i| i.request.model.clone())
             .unwrap_or_default();
         let url = format!("{}/models/{model}:batchGenerateContent", self.endpoint(cx));
-        let requests: Vec<Value> = req
-            .items
-            .iter()
-            .map(|item| {
-                json!({
-                    "request": request_to_gemini(&item.request),
-                    "metadata": { "key": item.custom_id },
-                })
-            })
-            .collect();
-        let body = json!({
-            "batch": { "input_config": { "requests": { "requests": requests } } }
-        });
+        let body = batch_request_body(&req, &model);
         let req = self.auth(HttpRequest::post(&url).json(body), cx);
         let value = post_json(&*self.http, req).await?;
         Ok(gemini_batch_to_handle(&value))
@@ -225,14 +241,7 @@ impl Provider for GeminiProvider {
         let url = format!("{}/batches/{upstream_id}", self.endpoint(cx));
         let req = self.auth(HttpRequest::get(&url), cx);
         let value = post_json(&*self.http, req).await?;
-        let entries = value
-            .get("response")
-            .and_then(|r| r.get("inlinedResponses"))
-            // The array is nested under a second `inlinedResponses` key; tolerate a flat array too.
-            .map(|ir| ir.get("inlinedResponses").unwrap_or(ir))
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let entries = batch_inlined_responses(&value).cloned().unwrap_or_default();
         let results: Vec<Result<BatchResult, ModelError>> = entries
             .iter()
             .filter_map(gemini_inline_result)
@@ -265,8 +274,13 @@ fn embedding_request_to_gemini(req: &EmbeddingRequest, task_type: Option<&str>) 
 }
 
 fn gemini_to_embeddings(value: Value, model: &str) -> EmbeddingResponse {
-    // Response is `{ "embeddings": [ { "values": [..] }, .. ] }` in input order; batchEmbedContents
-    // reports no usage, so accounting stays at the canonical default (the core never invents counts).
+    // Response is `{ "embeddings": [ { "values": [..] }, .. ], "usageMetadata": { "promptTokenCount" } }`
+    // in input order. Usage is relayed when reported; otherwise it stays at the canonical default (the
+    // core never invents counts).
+    let prompt_tokens = value
+        .pointer("/usageMetadata/promptTokenCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let embeddings = value
         .get("embeddings")
         .and_then(Value::as_array)
@@ -296,14 +310,74 @@ fn gemini_to_embeddings(value: Value, model: &str) -> EmbeddingResponse {
     EmbeddingResponse {
         model: model.to_string(),
         embeddings,
-        usage: Usage::default(),
+        usage: Usage {
+            prompt_tokens,
+            total_tokens: prompt_tokens,
+            ..Usage::default()
+        },
     }
 }
+
+/// Prefix marking a canonical redacted-reasoning block as a Gemini thought signature (module docs).
+/// It keeps another provider's opaque reasoning from being replayed to Gemini as a signature.
+const SIGNATURE_TAG: &str = crate::GEMINI_SIGNATURE_TAG;
+
+/// Google's documented placeholder for a function call the API did not generate itself (history
+/// from another model, or a client that dropped the signature): it skips signature validation, which
+/// Gemini 3+ otherwise enforces with a 400 on every current-turn call.
+const SKIP_SIGNATURE_VALIDATION: &str = "skip_thought_signature_validator";
+
+/// The largest `thinkingBudget` every budget-style (2.x) model accepts (2.5 Flash-Lite: 512 to
+/// 24576). An out-of-range budget is a 400, not a clamp.
+const MAX_THINKING_BUDGET: u64 = 24_576;
+
+/// Consumer-dialect fields this edge maps onto Gemini fields instead of forwarding them.
+const MAPPED_EXTRA: &[&str] = &[
+    "generationConfig",
+    "generation_config",
+    "response_format",
+    "text",
+    "output_config",
+    "reasoning",
+    "reasoning_effort",
+    "thinking",
+    "seed",
+    "presence_penalty",
+    "frequency_penalty",
+    "top_k",
+    "n",
+];
+
+/// Consumer-dialect fields (OpenAI chat, OpenAI Responses, Anthropic Messages) with no Gemini
+/// equivalent. Gemini rejects unknown fields, so forwarding these would fail every request that
+/// carries one (the OpenAI SDK sends `stream_options` on every streamed call). They are transport or
+/// account hints for the consumer's own dialect and are consumed here. `store` names a Gemini field
+/// too, but there it controls upstream request logging, which is the operator's decision.
+const DROPPED_EXTRA: &[&str] = &[
+    "stream_options",
+    "user",
+    "parallel_tool_calls",
+    "metadata",
+    "store",
+    "include",
+    "prompt_cache_key",
+    "prompt_cache_retention",
+    "safety_identifier",
+    "service_tier",
+    "truncation",
+    "logprobs",
+    "top_logprobs",
+    "logit_bias",
+    "max_tool_calls",
+    "verbosity",
+    "cache_control",
+];
 
 /// Map a canonical [`ChatRequest`] onto Gemini's `generateContent` body. `pub(crate)` because the
 /// Vertex provider's `generateContent` body is byte-for-byte the same schema (only the URL host/path
 /// and auth differ), so it reuses this verbatim rather than duplicating the mapping.
 pub(crate) fn request_to_gemini(req: &ChatRequest) -> Value {
+    let generation = gemini_generation(&req.model);
     let mut obj = Map::new();
 
     // System text → systemInstruction (Gemini has no system role).
@@ -321,44 +395,18 @@ pub(crate) fn request_to_gemini(req: &ChatRequest) -> Value {
         );
     }
 
-    let contents: Vec<Value> = req
-        .messages
-        .iter()
-        .filter(|m| m.role != Role::System)
-        .map(message_to_gemini)
-        .collect();
-    obj.insert("contents".into(), json!(contents));
+    obj.insert(
+        "contents".into(),
+        Value::Array(contents_to_gemini(&req.messages, generation)),
+    );
 
-    let mut gen = Map::new();
-    if let Some(v) = req.max_tokens {
-        gen.insert("maxOutputTokens".into(), json!(v));
-    }
-    if let Some(v) = req.temperature {
-        gen.insert("temperature".into(), json!(v));
-    }
-    if let Some(v) = req.top_p {
-        gen.insert("topP".into(), json!(v));
-    }
-    if !req.stop.is_empty() {
-        gen.insert("stopSequences".into(), json!(req.stop));
-    }
-    // Gemini carries the thinking budget inside generationConfig (clamped to the model's range upstream).
-    if let Some(t) = req.thinking {
-        gen.insert(
-            "thinkingConfig".into(),
-            json!({ "thinkingBudget": crate::thinking::budget_tokens(t) }),
-        );
-    }
+    let gen = generation_config(req, generation);
     if !gen.is_empty() {
         obj.insert("generationConfig".into(), Value::Object(gen));
     }
 
     if !req.tools.is_empty() {
-        let decls: Vec<Value> = req
-            .tools
-            .iter()
-            .map(|t| json!({ "name": t.name, "description": t.description, "parameters": t.parameters }))
-            .collect();
+        let decls: Vec<Value> = req.tools.iter().map(tool_to_gemini).collect();
         obj.insert("tools".into(), json!([{ "functionDeclarations": decls }]));
     }
     if let Some(tc) = &req.tool_choice {
@@ -372,60 +420,361 @@ pub(crate) fn request_to_gemini(req: &ChatRequest) -> Value {
         obj.insert("toolConfig".into(), json!({ "functionCallingConfig": cfg }));
     }
     for (k, v) in &req.extra {
+        if MAPPED_EXTRA.contains(&k.as_str()) || DROPPED_EXTRA.contains(&k.as_str()) {
+            continue;
+        }
         obj.entry(k.clone()).or_insert_with(|| v.clone());
     }
     Value::Object(obj)
 }
 
-fn message_to_gemini(msg: &Message) -> Value {
-    if msg.role == Role::Tool {
-        return json!({
-            "role": "user",
-            "parts": [{
-                "functionResponse": {
-                    "name": msg.name.clone().unwrap_or_default(),
-                    "response": { "content": msg.text_content() },
-                }
-            }],
-        });
-    }
+/// The Gemini major version in a model id (`gemini-2.5-flash` → 2, `gemini-4-carbon` → 4). `None` for
+/// ids that name no version (`gemini-flash-latest`, tuned models); callers then pick the choice that
+/// is valid on every generation.
+fn gemini_generation(model: &str) -> Option<u32> {
+    let rest = &model[model.find("gemini-")? + "gemini-".len()..];
+    let digits = rest.split(|c: char| !c.is_ascii_digit()).next()?;
+    digits.parse().ok()
+}
 
-    let role = if msg.role == Role::Assistant {
-        "model"
-    } else {
-        "user"
+/// A function declaration. The schema rides as `parametersJsonSchema`, which takes standard JSON
+/// Schema: the older `parameters` field is an OpenAPI subset that rejects keywords every OpenAI and
+/// Anthropic client sends (`additionalProperties`, `$schema`, `const`) with a 400.
+fn tool_to_gemini(tool: &ToolDef) -> Value {
+    let mut decl = Map::new();
+    decl.insert("name".into(), json!(tool.name));
+    if let Some(description) = &tool.description {
+        decl.insert("description".into(), json!(description));
+    }
+    if !tool.parameters.is_null() {
+        decl.insert("parametersJsonSchema".into(), tool.parameters.clone());
+    }
+    Value::Object(decl)
+}
+
+/// Build `generationConfig`: the canonical sampling fields, the consumer-dialect fields named in
+/// [`MAPPED_EXTRA`], then a caller's native `generationConfig`, which wins key by key.
+fn generation_config(req: &ChatRequest, generation: Option<u32>) -> Map<String, Value> {
+    let extra = &req.extra;
+    let mut gen = Map::new();
+    if let Some(v) = req.max_tokens {
+        gen.insert("maxOutputTokens".into(), json!(v));
+    }
+    if let Some(v) = req.temperature {
+        gen.insert("temperature".into(), json!(v));
+    }
+    if let Some(v) = req.top_p {
+        gen.insert("topP".into(), json!(v));
+    }
+    if !req.stop.is_empty() {
+        gen.insert("stopSequences".into(), json!(req.stop));
+    }
+    for (from, to) in [
+        ("seed", "seed"),
+        ("presence_penalty", "presencePenalty"),
+        ("frequency_penalty", "frequencyPenalty"),
+        ("top_k", "topK"),
+    ] {
+        if let Some(v) = extra.get(from).filter(|v| v.is_number()) {
+            gen.insert(to.into(), v.clone());
+        }
+    }
+    if let Some(n) = extra.get("n").and_then(Value::as_u64).filter(|&n| n > 1) {
+        gen.insert("candidateCount".into(), json!(n));
+    }
+    if let Some(thinking) = thinking_config(req, generation) {
+        gen.insert("thinkingConfig".into(), thinking);
+    }
+    if let Some(schema) = structured_output(extra) {
+        gen.insert("responseMimeType".into(), json!("application/json"));
+        if let Some(schema) = schema {
+            gen.insert("responseJsonSchema".into(), schema.clone());
+        }
+    }
+    for key in ["generationConfig", "generation_config"] {
+        if let Some(Value::Object(native)) = extra.get(key) {
+            for (k, v) in native {
+                gen.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    gen
+}
+
+/// `thinkingConfig`, or `None` when nothing asks for one (the model's default then applies). The
+/// effort comes from the canonical ladder, else from a Responses `reasoning.effort` or an Anthropic
+/// `output_config.effort`, else from an Anthropic `thinking.budget_tokens`.
+fn thinking_config(req: &ChatRequest, generation: Option<u32>) -> Option<Value> {
+    let leveled = generation.is_some_and(|g| g >= 3);
+    let mut cfg = Map::new();
+    let rung = req.thinking.or_else(|| dialect_effort(&req.extra));
+    let budget = req
+        .extra
+        .get("thinking")
+        .filter(|t| t.get("type").and_then(Value::as_str) == Some("enabled"))
+        .and_then(|t| t.get("budget_tokens"))
+        .and_then(Value::as_u64);
+    match (rung, budget) {
+        (Some(t), _) if leveled => {
+            cfg.insert("thinkingLevel".into(), json!(thinking_level(t)));
+        }
+        (Some(t), _) => {
+            let budget = u64::from(crate::thinking::budget_tokens(t)).min(MAX_THINKING_BUDGET);
+            cfg.insert("thinkingBudget".into(), json!(budget));
+        }
+        (None, Some(b)) if leveled => {
+            cfg.insert(
+                "thinkingLevel".into(),
+                json!(thinking_level(rung_for_budget(b))),
+            );
+        }
+        (None, Some(b)) => {
+            cfg.insert("thinkingBudget".into(), json!(b.min(MAX_THINKING_BUDGET)));
+        }
+        (None, None) => {}
+    }
+    if wants_thought_summaries(&req.extra) {
+        cfg.insert("includeThoughts".into(), json!(true));
+    }
+    (!cfg.is_empty()).then_some(Value::Object(cfg))
+}
+
+/// The ladder as a Gemini 3+ `thinkingLevel`. `low`, `medium` and `high` are what the Gemini 4
+/// models and the Gemini 3.x Flash, Flash-Lite and 3.1 Pro text models share (the older
+/// `gemini-3-pro-preview` takes only `low`/`high`). `xhigh` exists only on Gemini 4 Neon and
+/// Hydrogen, so the two top rungs collapse onto `high` (lossy by design, like the OpenAI ladder). A
+/// caller who wants `xhigh` or `minimal` sends a native `generationConfig.thinkingConfig`.
+fn thinking_level(t: Thinking) -> &'static str {
+    match t {
+        Thinking::Low => "low",
+        Thinking::Med => "medium",
+        Thinking::High | Thinking::Highx | Thinking::Max => "high",
+    }
+}
+
+/// The nearest ladder rung for an Anthropic thinking budget (the same rungs as
+/// [`crate::thinking::budget_tokens`]).
+fn rung_for_budget(budget: u64) -> Thinking {
+    match budget {
+        0..=1024 => Thinking::Low,
+        1025..=4096 => Thinking::Med,
+        _ => Thinking::High,
+    }
+}
+
+/// An effort string from the Responses `reasoning.effort` or the Anthropic `output_config.effort`.
+fn dialect_effort(extra: &Map<String, Value>) -> Option<Thinking> {
+    let effort = extra
+        .get("reasoning")
+        .and_then(|r| r.get("effort"))
+        .or_else(|| extra.get("output_config").and_then(|c| c.get("effort")))?;
+    Some(match effort.as_str()? {
+        "minimal" | "low" => Thinking::Low,
+        "medium" => Thinking::Med,
+        "high" => Thinking::High,
+        "xhigh" => Thinking::Highx,
+        "max" => Thinking::Max,
+        _ => return None,
+    })
+}
+
+/// Whether the consumer asked to see reasoning: a Responses `reasoning.summary` (or the older
+/// `generate_summary`) other than `none`, or Anthropic thinking that is not `display: "omitted"`.
+fn wants_thought_summaries(extra: &Map<String, Value>) -> bool {
+    let summary = |key: &str| {
+        extra
+            .get("reasoning")
+            .and_then(|r| r.get(key))
+            .and_then(Value::as_str)
+            .is_some_and(|s| s != "none")
     };
-    let mut parts: Vec<Value> = msg
-        .content
-        .iter()
-        .filter_map(|p| match p {
-            ContentPart::Text { text } => Some(json!({ "text": text })),
+    let anthropic = extra.get("thinking").is_some_and(|t| {
+        matches!(
+            t.get("type").and_then(Value::as_str),
+            Some("enabled" | "adaptive")
+        ) && t.get("display").and_then(Value::as_str) != Some("omitted")
+    });
+    summary("summary") || summary("generate_summary") || anthropic
+}
+
+/// A JSON-output request from the chat `response_format`, the Responses `text.format`, or the
+/// Anthropic `output_config.format`: `Some(Some(schema))` for a JSON schema, `Some(None)` for plain
+/// JSON mode, `None` for text.
+fn structured_output(extra: &Map<String, Value>) -> Option<Option<&Value>> {
+    let format = extra
+        .get("response_format")
+        .or_else(|| extra.get("text").and_then(|t| t.get("format")))
+        .or_else(|| extra.get("output_config").and_then(|c| c.get("format")))?;
+    match format.get("type").and_then(Value::as_str)? {
+        "json_schema" => Some(
+            format
+                .pointer("/json_schema/schema")
+                .or_else(|| format.get("schema")),
+        ),
+        "json_object" => Some(None),
+        _ => None,
+    }
+}
+
+/// Map the non-system conversation onto `contents`. A run of tool messages becomes one `user`
+/// content (one `functionResponse` per result, in call order), and a message that maps to no parts
+/// is left out, since Gemini rejects a content with empty `parts`.
+fn contents_to_gemini(messages: &[Message], generation: Option<u32>) -> Vec<Value> {
+    let mut contents = Vec::new();
+    let mut responses: Vec<Value> = Vec::new();
+    for msg in messages.iter().filter(|m| m.role != Role::System) {
+        if msg.role == Role::Tool {
+            responses.push(function_response_part(msg, messages));
+            continue;
+        }
+        if !responses.is_empty() {
+            contents.push(json!({ "role": "user", "parts": std::mem::take(&mut responses) }));
+        }
+        let content = message_to_gemini(msg, generation);
+        if content["parts"].as_array().is_some_and(|p| !p.is_empty()) {
+            contents.push(content);
+        }
+    }
+    if !responses.is_empty() {
+        contents.push(json!({ "role": "user", "parts": responses }));
+    }
+    contents
+}
+
+/// One tool result as a `functionResponse` part. The name comes from the assistant call the result
+/// answers (OpenAI-dialect tool results carry only `tool_call_id`), falling back to the message's own
+/// `name`.
+fn function_response_part(msg: &Message, messages: &[Message]) -> Value {
+    let id = msg.tool_call_id.as_deref().filter(|id| !id.is_empty());
+    let name = id
+        .and_then(|id| {
+            messages
+                .iter()
+                .flat_map(|m| &m.tool_calls)
+                .find(|call| call.id == id)
+                .map(|call| call.name.as_str())
+        })
+        .or(msg.name.as_deref())
+        .unwrap_or_default();
+    let mut response = Map::new();
+    response.insert("name".into(), json!(name));
+    if let Some(id) = id {
+        response.insert("id".into(), json!(id));
+    }
+    response.insert("response".into(), json!({ "content": msg.text_content() }));
+    json!({ "functionResponse": response })
+}
+
+fn message_to_gemini(msg: &Message, generation: Option<u32>) -> Value {
+    let model_turn = msg.role == Role::Assistant;
+    let role = if model_turn { "model" } else { "user" };
+    let mut parts: Vec<Value> = Vec::new();
+    let mut signatures = Vec::new();
+    for part in &msg.content {
+        match part {
+            // Gemini rejects an empty text part.
+            ContentPart::Text { text } if text.is_empty() => {}
+            ContentPart::Text { text } => parts.push(json!({ "text": text })),
             // `fileUri` takes an uploaded/remote file; inline bytes must ride as `inlineData`.
-            ContentPart::ImageUrl { url, .. } => Some(match crate::split_base64_data_url(url) {
-                Some((mime_type, data)) => {
-                    json!({ "inlineData": { "mimeType": mime_type, "data": data } })
-                }
-                None => json!({ "fileData": { "fileUri": url } }),
-            }),
+            ContentPart::ImageUrl { url, .. } => {
+                parts.push(match crate::split_base64_data_url(url) {
+                    Some((mime_type, data)) => {
+                        json!({ "inlineData": { "mimeType": mime_type, "data": data } })
+                    }
+                    None => json!({ "fileData": { "fileUri": url } }),
+                })
+            }
             ContentPart::InputAudio { data, format } => {
                 let mime_type = audio_mime_type(format)
                     .expect("audio format preflighted before Gemini request mapping");
-                Some(json!({ "inlineData": { "mimeType": mime_type, "data": data } }))
+                parts.push(json!({ "inlineData": { "mimeType": mime_type, "data": data } }));
             }
-            // Anthropic-style signed thinking blocks have no Gemini representation; reasoning does not
-            // port across providers, so drop them at this edge rather than emit an invalid part.
-            ContentPart::Thinking { .. }
-            | ContentPart::RedactedThinking { .. }
-            | ContentPart::Compaction { .. } => None,
-        })
-        .collect();
+            // Thought summaries are not inputs. Only a Gemini thought signature (tagged, see the module
+            // docs) is replayed; another provider's signed or redacted reasoning has no Gemini form.
+            ContentPart::Thinking { signature, .. } => {
+                signatures.extend(signature.as_deref().and_then(decode_signature));
+            }
+            ContentPart::RedactedThinking { data } => signatures.extend(decode_signature(data)),
+            ContentPart::Compaction { .. } => {}
+        }
+    }
 
-    for call in &msg.tool_calls {
-        let args: Value = serde_json::from_str(&call.arguments).unwrap_or_else(|_| json!({}));
-        parts.push(json!({ "functionCall": { "name": call.name, "args": args } }));
+    let first_call = parts.len();
+    parts.extend(msg.tool_calls.iter().map(function_call_part));
+    if model_turn {
+        attach_signatures(&mut parts, first_call, &signatures);
+        // Gemini 3+ validates the first call of every step in the current turn.
+        let validated = generation.is_none_or(|g| g >= 3);
+        if let Some(Value::Object(first)) = parts.get_mut(first_call).filter(|_| validated) {
+            first
+                .entry("thoughtSignature")
+                .or_insert_with(|| json!(SKIP_SIGNATURE_VALIDATION));
+        }
     }
 
     json!({ "role": role, "parts": parts })
+}
+
+/// An assistant tool call as a `functionCall` part. Gemini requires `args` to be an object, so an
+/// empty or non-object argument string becomes `{}`.
+fn function_call_part(call: &ToolCall) -> Value {
+    let args = serde_json::from_str::<Value>(&call.arguments)
+        .ok()
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    let mut fc = Map::new();
+    fc.insert("name".into(), json!(call.name));
+    fc.insert("args".into(), args);
+    if !call.id.is_empty() {
+        fc.insert("id".into(), json!(call.id));
+    }
+    json!({ "functionCall": fc })
+}
+
+/// Which response part a thought signature came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SignatureSlot {
+    /// The N-th function call of the response.
+    Call(usize),
+    /// A part that is not a function call (Gemini puts it on the last one).
+    Part,
+}
+
+fn encode_signature(slot: SignatureSlot, signature: &str) -> String {
+    match slot {
+        SignatureSlot::Call(n) => format!("{SIGNATURE_TAG}fc{n}:{signature}"),
+        SignatureSlot::Part => format!("{SIGNATURE_TAG}part:{signature}"),
+    }
+}
+
+/// The slot and signature of a tagged block; `None` for anything else.
+fn decode_signature(data: &str) -> Option<(SignatureSlot, &str)> {
+    let (slot, signature) = data.strip_prefix(SIGNATURE_TAG)?.split_once(':')?;
+    let slot = match slot {
+        "part" => SignatureSlot::Part,
+        other => SignatureSlot::Call(other.strip_prefix("fc")?.parse().ok()?),
+    };
+    (!signature.is_empty()).then_some((slot, signature))
+}
+
+/// Put each replayed signature back on the part it came from: the N-th function call, or the last
+/// text part. A slot that no longer exists falls back to the first function call. A part keeps the
+/// first signature it is given.
+fn attach_signatures(parts: &mut [Value], first_call: usize, signatures: &[(SignatureSlot, &str)]) {
+    let has_calls = first_call < parts.len();
+    for &(slot, signature) in signatures {
+        let target = match slot {
+            SignatureSlot::Call(n) => Some(first_call + n).filter(|&i| i < parts.len()),
+            SignatureSlot::Part => (0..first_call)
+                .rev()
+                .find(|&i| parts[i].get("text").is_some()),
+        }
+        .or(has_calls.then_some(first_call));
+        if let Some(Value::Object(part)) = target.and_then(|i| parts.get_mut(i)) {
+            part.entry("thoughtSignature")
+                .or_insert_with(|| json!(signature));
+        }
+    }
 }
 
 /// Gemini's documented audio-input formats. Keep this table explicit rather than inventing
@@ -443,10 +792,11 @@ fn audio_mime_type(format: &str) -> Option<&'static str> {
     }
 }
 
-pub(crate) fn ensure_audio_input_supported(
-    req: &ChatRequest,
-    provider: &str,
-) -> Result<(), ModelError> {
+/// Reject, before any network call, what the Gemini wire cannot carry, so the router can fall
+/// through without a health penalty: native compaction, an audio format Gemini does not take, and
+/// server-side conversation state (`previous_response_id` / `conversation` from the Responses
+/// dialect), whose history Gemini never saw. Answering without it would silently lose the context.
+pub(crate) fn ensure_supported(req: &ChatRequest, provider: &str) -> Result<(), ModelError> {
     if req.has_compaction()
         || req.extra.contains_key("context_management")
         || req.extra.contains_key("compaction")
@@ -454,6 +804,13 @@ pub(crate) fn ensure_audio_input_supported(
         return Err(ModelError::Unsupported(
             "native API compaction is not supported by this endpoint".into(),
         ));
+    }
+    for key in ["previous_response_id", "conversation"] {
+        if req.extra.get(key).is_some_and(|v| !v.is_null()) {
+            return Err(ModelError::Unsupported(format!(
+                "provider '{provider}' cannot resume server-side conversation state (`{key}`)"
+            )));
+        }
     }
     for part in req.messages.iter().flat_map(|message| &message.content) {
         if let ContentPart::InputAudio { format, .. } = part {
@@ -465,6 +822,20 @@ pub(crate) fn ensure_audio_input_supported(
         }
     }
     Ok(())
+}
+
+/// Percent-encode a query-string value (RFC 3986 unreserved characters pass through).
+pub(crate) fn query_escape(value: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
 }
 
 /// Map a Gemini `generateContent` *response* onto canonical [`StreamChunk`]s. `pub(crate)` because
@@ -491,36 +862,8 @@ pub(crate) fn gemini_to_chunks(value: Value, fallback_model: &str) -> Vec<Stream
             let mut saw_tool = false;
             let mut tool_index = 0u32;
 
-            if let Some(parts) = candidate
-                .get("content")
-                .and_then(|c| c.get("parts"))
-                .and_then(Value::as_array)
-            {
-                for part in parts {
-                    if let Some(text) = part.get("text").and_then(Value::as_str) {
-                        if !text.is_empty() {
-                            chunks.push(StreamChunk::Content {
-                                index,
-                                delta: text.to_string(),
-                            });
-                        }
-                    } else if let Some(fc) = part.get("functionCall") {
-                        saw_tool = true;
-                        let arguments = fc.get("args").map(|v| v.to_string());
-                        chunks.push(StreamChunk::ToolCall {
-                            index,
-                            call: ToolCallDelta {
-                                index: tool_index,
-                                // Gemini 3 emits a per-call id to echo in the functionResponse;
-                                // older models omit it (pair by name in that case).
-                                id: fc.get("id").and_then(Value::as_str).map(str::to_owned),
-                                name: fc.get("name").and_then(Value::as_str).map(str::to_owned),
-                                arguments,
-                            },
-                        });
-                        tool_index += 1;
-                    }
-                }
+            for part in candidate_parts(candidate) {
+                saw_tool |= part_to_chunks(part, index, &mut tool_index, &mut chunks);
             }
 
             let reason = if saw_tool {
@@ -555,35 +898,98 @@ pub(crate) fn gemini_to_chunks(value: Value, fallback_model: &str) -> Vec<Stream
     }
 
     if let Some(usage) = value.get("usageMetadata") {
-        let prompt = usage
-            .get("promptTokenCount")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let completion = usage
-            .get("candidatesTokenCount")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let total = usage
-            .get("totalTokenCount")
-            .and_then(Value::as_u64)
-            .unwrap_or(prompt + completion);
-        // Gemini reports context-cache hits as `cachedContentTokenCount` — a cache read. There is no
-        // implicit creation count (cached content is created out-of-band), so creation stays 0.
-        let cache_read = usage
-            .get("cachedContentTokenCount")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        chunks.push(StreamChunk::Usage(Usage {
-            prompt_tokens: prompt,
-            completion_tokens: completion,
-            total_tokens: total,
-            cost_usd: None,
-            cache_read_tokens: cache_read,
-            cache_creation_tokens: 0,
-        }));
+        chunks.push(StreamChunk::Usage(gemini_usage(usage)));
     }
 
     chunks
+}
+
+/// The `content.parts` of one candidate (empty when it has none, e.g. a terminal stream event).
+fn candidate_parts(candidate: &Value) -> &[Value] {
+    candidate
+        .get("content")
+        .and_then(|c| c.get("parts"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
+/// Map one response part onto canonical chunks, shared by the unary and streaming paths. Returns
+/// whether the part was a function call. A `thought: true` part is reasoning, not answer text. A
+/// `thoughtSignature` leaves as a tagged [`StreamChunk::RedactedThinking`] (module docs): before the
+/// call it belongs to, or after the text part it rides on (streaming may deliver it on an empty one).
+fn part_to_chunks(
+    part: &Value,
+    index: u32,
+    tool_index: &mut u32,
+    out: &mut Vec<StreamChunk>,
+) -> bool {
+    let signature = part
+        .get("thoughtSignature")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    if let Some(call) = part.get("functionCall") {
+        if let Some(signature) = signature {
+            out.push(StreamChunk::RedactedThinking {
+                index,
+                data: encode_signature(SignatureSlot::Call(*tool_index as usize), signature),
+            });
+        }
+        out.push(StreamChunk::ToolCall {
+            index,
+            call: ToolCallDelta {
+                index: *tool_index,
+                // Gemini 3+ returns a per-call id to echo in the functionResponse; older models omit
+                // it.
+                id: call.get("id").and_then(Value::as_str).map(str::to_owned),
+                name: call.get("name").and_then(Value::as_str).map(str::to_owned),
+                arguments: call.get("args").map(Value::to_string),
+            },
+        });
+        *tool_index += 1;
+        return true;
+    }
+    if let Some(text) = part
+        .get("text")
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())
+    {
+        let delta = text.to_string();
+        out.push(
+            if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                StreamChunk::Thinking { index, delta }
+            } else {
+                StreamChunk::Content { index, delta }
+            },
+        );
+    }
+    if let Some(signature) = signature {
+        out.push(StreamChunk::RedactedThinking {
+            index,
+            data: encode_signature(SignatureSlot::Part, signature),
+        });
+    }
+    false
+}
+
+/// `usageMetadata` → canonical usage. Thinking tokens are billed as output but are not part of
+/// `candidatesTokenCount`, so completion is candidates + thoughts; tool-use prompt tokens (grounding)
+/// are input. `promptTokenCount` already includes the cached part, reported as the cache read.
+fn gemini_usage(usage: &Value) -> Usage {
+    let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let prompt = count("promptTokenCount") + count("toolUsePromptTokenCount");
+    let completion = count("candidatesTokenCount") + count("thoughtsTokenCount");
+    Usage {
+        prompt_tokens: prompt,
+        completion_tokens: completion,
+        total_tokens: usage
+            .get("totalTokenCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(prompt + completion),
+        cost_usd: None,
+        cache_read_tokens: count("cachedContentTokenCount"),
+        cache_creation_tokens: 0,
+    }
 }
 
 #[derive(Default)]
@@ -646,33 +1052,10 @@ fn gemini_event_to_chunks(
     if let Some(candidates) = event.get("candidates").and_then(Value::as_array) {
         for candidate in candidates {
             let index = candidate.get("index").and_then(Value::as_u64).unwrap_or(0) as u32;
-            if let Some(parts) = candidate
-                .get("content")
-                .and_then(|content| content.get("parts"))
-                .and_then(Value::as_array)
-            {
-                for part in parts {
-                    if let Some(text) = part.get("text").and_then(Value::as_str) {
-                        if !text.is_empty() {
-                            chunks.push(StreamChunk::Content {
-                                index,
-                                delta: text.to_string(),
-                            });
-                        }
-                    } else if let Some(call) = part.get("functionCall") {
-                        let tool_index = state.next_tool_indexes.entry(index).or_default();
-                        chunks.push(StreamChunk::ToolCall {
-                            index,
-                            call: ToolCallDelta {
-                                index: *tool_index,
-                                id: call.get("id").and_then(Value::as_str).map(str::to_owned),
-                                name: call.get("name").and_then(Value::as_str).map(str::to_owned),
-                                arguments: call.get("args").map(Value::to_string),
-                            },
-                        });
-                        *tool_index += 1;
-                        state.saw_tools.insert(index);
-                    }
+            let tool_index = state.next_tool_indexes.entry(index).or_default();
+            for part in candidate_parts(candidate) {
+                if part_to_chunks(part, index, tool_index, &mut chunks) {
+                    state.saw_tools.insert(index);
                 }
             }
 
@@ -703,43 +1086,37 @@ fn gemini_event_to_chunks(
     }
 
     if let Some(usage) = event.get("usageMetadata") {
-        let prompt = usage
-            .get("promptTokenCount")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let completion = usage
-            .get("candidatesTokenCount")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        chunks.push(StreamChunk::Usage(Usage {
-            prompt_tokens: prompt,
-            completion_tokens: completion,
-            total_tokens: usage
-                .get("totalTokenCount")
-                .and_then(Value::as_u64)
-                .unwrap_or(prompt + completion),
-            cost_usd: None,
-            cache_read_tokens: usage
-                .get("cachedContentTokenCount")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-            cache_creation_tokens: 0,
-        }));
+        chunks.push(StreamChunk::Usage(gemini_usage(usage)));
     }
 
     Ok(chunks)
 }
 
+/// Gemini and Vertex `finishReason` values → canonical. Unknown values are a normal stop.
 fn map_finish_reason(reason: &str) -> FinishReason {
     match reason {
-        "MAX_TOKENS" => FinishReason::Length,
-        "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" | "IMAGE_SAFETY" => {
-            FinishReason::ContentFilter
-        }
+        // `CONTINUATION` (Gemini 4 long decode): the per-request output cap cut the answer short. The
+        // continuation token has no canonical carrier, so to the consumer this is a length stop.
+        "MAX_TOKENS" | "CONTINUATION" => FinishReason::Length,
+        "SAFETY"
+        | "RECITATION"
+        | "BLOCKLIST"
+        | "PROHIBITED_CONTENT"
+        | "SPII"
+        | "IMAGE_SAFETY"
+        | "IMAGE_PROHIBITED_CONTENT"
+        | "IMAGE_RECITATION"
+        | "MODEL_ARMOR"
+        | "ESCALATION"
+        | "PUP_LIMITED_DISABLED" => FinishReason::ContentFilter,
         // Abnormal terminations — distinct from a clean stop (spec groups these as error cases).
         "MALFORMED_FUNCTION_CALL"
         | "UNEXPECTED_TOOL_CALL"
         | "TOO_MANY_TOOL_CALLS"
+        | "MISSING_THOUGHT_SIGNATURE"
+        | "MALFORMED_RESPONSE"
+        | "IMAGE_OTHER"
+        | "NO_IMAGE"
         | "OTHER"
         | "LANGUAGE" => FinishReason::Error,
         // STOP, FINISH_REASON_UNSPECIFIED, and unknown values are a normal stop.
@@ -747,9 +1124,6 @@ fn map_finish_reason(reason: &str) -> FinishReason {
     }
 }
 
-/// A Gemini batch long-running-operation → canonical [`BatchHandle`]. State and counts live under
-/// `metadata`; the resource `name` is `batches/{id}` — keep the id past that prefix so retrieve/cancel
-/// address it. Instants are RFC-3339 strings (not unix seconds), so the numeric fields stay `None`.
 /// Map one `GET /v1beta/models` entry to canonical [`ModelInfo`]. `None` (skipped) when it has no
 /// `name`. The id is `name` with the `models/` prefix stripped (what the generate API takes).
 fn gemini_model_to_info(m: &Value) -> Option<ModelInfo> {
@@ -813,6 +1187,48 @@ fn gemini_modality(methods: &[&str]) -> Option<Modality> {
     }
 }
 
+/// The `batchGenerateContent` body: every item through the live chat mapper, keyed by its
+/// `custom_id` under `metadata.key`. `displayName` and `model` are required fields of the batch
+/// resource (the model repeats the URL's).
+fn batch_request_body(req: &BatchSpec, model: &str) -> Value {
+    let requests: Vec<Value> = req
+        .items
+        .iter()
+        .map(|item| {
+            json!({
+                "request": request_to_gemini(&item.request),
+                "metadata": { "key": item.custom_id },
+            })
+        })
+        .collect();
+    json!({
+        "batch": {
+            "model": format!("models/{model}"),
+            "displayName": "llmleaf-batch",
+            "inputConfig": { "requests": { "requests": requests } },
+        }
+    })
+}
+
+/// The inline results of a batch operation: `response.inlinedResponses.inlinedResponses`, where the
+/// finished operation carries them. The batch resource in `metadata.output` and a flat array are
+/// tolerated too.
+fn batch_inlined_responses(value: &Value) -> Option<&Vec<Value>> {
+    [
+        value.get("response"),
+        value.pointer("/response/output"),
+        value.pointer("/metadata/output"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|holder| holder.get("inlinedResponses"))
+    .map(|ir| ir.get("inlinedResponses").unwrap_or(ir))
+    .find_map(Value::as_array)
+}
+
+/// A Gemini batch long-running-operation → canonical [`BatchHandle`]. State and counts live under
+/// `metadata`; the resource `name` is `batches/{id}` — keep the id past that prefix so retrieve/cancel
+/// address it. Instants are RFC-3339 strings (not unix seconds), so the numeric fields stay `None`.
 fn gemini_batch_to_handle(value: &Value) -> BatchHandle {
     let id = value
         .get("name")
@@ -906,6 +1322,390 @@ fn gemini_inline_result(entry: &Value) -> Option<BatchResult> {
 mod tests {
     use super::*;
 
+    fn chat(model: &str, messages: Vec<Message>) -> ChatRequest {
+        ChatRequest {
+            model: model.into(),
+            messages,
+            max_tokens: None,
+            temperature: None,
+            top_p: None,
+            stop: vec![],
+            stream: true,
+            tools: vec![],
+            tool_choice: None,
+            thinking: None,
+            extra: Default::default(),
+        }
+    }
+
+    fn assistant_calls(content: Vec<ContentPart>, calls: &[(&str, &str)]) -> Message {
+        Message {
+            role: Role::Assistant,
+            content,
+            tool_calls: calls
+                .iter()
+                .map(|(id, name)| ToolCall {
+                    id: (*id).into(),
+                    name: (*name).into(),
+                    arguments: "{\"city\":\"Paris\"}".into(),
+                })
+                .collect(),
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    fn tool_result(id: &str, text: &str) -> Message {
+        Message {
+            role: Role::Tool,
+            content: vec![ContentPart::Text { text: text.into() }],
+            tool_calls: vec![],
+            tool_call_id: Some(id.into()),
+            name: None,
+        }
+    }
+
+    #[test]
+    fn parallel_tool_results_share_one_content_and_take_the_call_name() {
+        // OpenAI-dialect tool results carry no name; Gemini requires it and wants every response to
+        // a parallel call in ONE content.
+        let req = chat(
+            "gemini-4-hydrogen",
+            vec![
+                Message::text(Role::User, "weather in Paris and London?"),
+                assistant_calls(vec![], &[("c1", "weather"), ("c2", "time")]),
+                tool_result("c1", "15C"),
+                tool_result("c2", "noon"),
+                Message::text(Role::User, "thanks"),
+            ],
+        );
+        let contents = request_to_gemini(&req)["contents"].clone();
+        assert_eq!(contents.as_array().unwrap().len(), 4);
+        let calls = &contents[1]["parts"];
+        assert_eq!(calls[0]["functionCall"]["id"], "c1");
+        assert_eq!(calls[0]["functionCall"]["args"]["city"], "Paris");
+        let responses = &contents[2];
+        assert_eq!(responses["role"], "user");
+        assert_eq!(responses["parts"].as_array().unwrap().len(), 2);
+        assert_eq!(responses["parts"][0]["functionResponse"]["name"], "weather");
+        assert_eq!(responses["parts"][0]["functionResponse"]["id"], "c1");
+        assert_eq!(responses["parts"][1]["functionResponse"]["name"], "time");
+        assert_eq!(
+            responses["parts"][1]["functionResponse"]["response"]["content"],
+            "noon"
+        );
+        assert_eq!(contents[3]["parts"][0]["text"], "thanks");
+    }
+
+    #[test]
+    fn thought_signature_round_trips_onto_its_function_call() {
+        // Response: the signature rides on the first call; it leaves as tagged redacted reasoning.
+        let resp = json!({
+            "candidates": [{
+                "index": 0,
+                "content": { "role": "model", "parts": [
+                    { "functionCall": { "id": "c1", "name": "weather", "args": {} },
+                      "thoughtSignature": "SIG_A" },
+                    { "functionCall": { "id": "c2", "name": "weather", "args": {} } }
+                ] },
+                "finishReason": "STOP"
+            }]
+        });
+        let collected = collect_chunks(gemini_to_chunks(resp, "gemini-4-carbon"));
+        let choice = &collected.choices[0];
+        assert_eq!(choice.tool_calls.len(), 2);
+        assert_eq!(
+            choice.thinking,
+            vec![ContentPart::RedactedThinking {
+                data: format!("{SIGNATURE_TAG}fc0:SIG_A")
+            }]
+        );
+
+        // Replay: the collected reasoning goes back on the first call, the second stays unsigned.
+        let mut replay = assistant_calls(
+            choice.thinking.clone(),
+            &[("c1", "weather"), ("c2", "weather")],
+        );
+        replay.content.push(ContentPart::Text {
+            text: "checking".into(),
+        });
+        let wire = message_to_gemini(&replay, Some(4));
+        assert_eq!(wire["parts"][0]["text"], "checking");
+        assert!(wire["parts"][0].get("thoughtSignature").is_none());
+        assert_eq!(wire["parts"][1]["thoughtSignature"], "SIG_A");
+        assert!(wire["parts"][2].get("thoughtSignature").is_none());
+    }
+
+    #[test]
+    fn unsigned_calls_get_the_documented_placeholder_on_gemini_3_and_later() {
+        // A client that dropped reasoning (or history from another model): Gemini 3+ would 400.
+        let foreign = ContentPart::Thinking {
+            thinking: "claude reasoning".into(),
+            signature: Some("anthropic-sig".into()),
+        };
+        let msg = assistant_calls(vec![foreign], &[("c1", "weather")]);
+        for generation in [Some(3), Some(4), None] {
+            let wire = message_to_gemini(&msg, generation);
+            assert_eq!(wire["parts"].as_array().unwrap().len(), 1);
+            assert_eq!(
+                wire["parts"][0]["thoughtSignature"],
+                SKIP_SIGNATURE_VALIDATION
+            );
+        }
+        // 2.x does not validate signatures; nothing is invented there.
+        let wire = message_to_gemini(&msg, Some(2));
+        assert!(wire["parts"][0].get("thoughtSignature").is_none());
+    }
+
+    #[test]
+    fn text_signature_and_thought_parts_map_to_reasoning() {
+        let resp = json!({
+            "candidates": [{
+                "content": { "parts": [
+                    { "text": "planning", "thought": true },
+                    { "text": "answer", "thoughtSignature": "SIG_T" }
+                ] },
+                "finishReason": "STOP"
+            }]
+        });
+        let collected = collect_chunks(gemini_to_chunks(resp, "gemini-3.8-flash"));
+        let choice = &collected.choices[0];
+        // Thought summaries are reasoning, never answer text.
+        assert_eq!(choice.text, "answer");
+        assert!(
+            matches!(&choice.thinking[0], ContentPart::Thinking { thinking, .. } if thinking == "planning")
+        );
+        assert!(
+            matches!(&choice.thinking[1], ContentPart::RedactedThinking { data } if data.ends_with("part:SIG_T"))
+        );
+
+        let mut replay = Message::text(Role::Assistant, "answer");
+        replay.content.extend(choice.thinking.iter().cloned());
+        let wire = message_to_gemini(&replay, Some(3));
+        assert_eq!(wire["parts"].as_array().unwrap().len(), 1);
+        assert_eq!(wire["parts"][0]["thoughtSignature"], "SIG_T");
+    }
+
+    #[test]
+    fn streamed_signature_on_an_empty_text_part_is_kept() {
+        let mut state = GeminiStreamState::default();
+        let chunks = gemini_event_to_chunks(
+            &json!({ "candidates": [{ "content": { "parts": [
+                { "text": "", "thoughtSignature": "SIG_E" }
+            ] }, "finishReason": "STOP" }] }),
+            &mut state,
+        )
+        .unwrap();
+        assert!(chunks.iter().any(|c| matches!(c,
+            StreamChunk::RedactedThinking { data, .. } if data.ends_with("part:SIG_E"))));
+    }
+
+    #[test]
+    fn consumer_dialect_fields_are_mapped_or_consumed_not_forwarded() {
+        let mut req = chat("gemini-4-neon", vec![Message::text(Role::User, "hi")]);
+        req.extra = serde_json::from_value(json!({
+            // OpenAI chat SDK
+            "stream_options": { "include_usage": true },
+            "user": "u-1",
+            "parallel_tool_calls": true,
+            "seed": 7,
+            "presence_penalty": 0.5,
+            "response_format": { "type": "json_schema",
+                "json_schema": { "name": "x", "schema": { "type": "object", "additionalProperties": false } } },
+            // Codex-style Responses
+            "store": false,
+            "include": ["reasoning.encrypted_content"],
+            "prompt_cache_key": "k",
+            "reasoning": { "effort": "medium", "summary": "auto" },
+            // Gemini-native: forwarded verbatim
+            "safetySettings": [{ "category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE" }],
+        }))
+        .unwrap();
+        let wire = request_to_gemini(&req);
+        for dropped in [
+            "stream_options",
+            "user",
+            "parallel_tool_calls",
+            "seed",
+            "presence_penalty",
+            "response_format",
+            "store",
+            "include",
+            "prompt_cache_key",
+            "reasoning",
+        ] {
+            assert!(
+                wire.get(dropped).is_none(),
+                "{dropped} must not reach Gemini"
+            );
+        }
+        let gen = &wire["generationConfig"];
+        assert_eq!(gen["seed"], 7);
+        assert_eq!(gen["presencePenalty"], 0.5);
+        assert_eq!(gen["responseMimeType"], "application/json");
+        assert_eq!(gen["responseJsonSchema"]["additionalProperties"], false);
+        assert_eq!(gen["thinkingConfig"]["thinkingLevel"], "medium");
+        assert_eq!(gen["thinkingConfig"]["includeThoughts"], true);
+        assert!(wire["safetySettings"].is_array());
+    }
+
+    #[test]
+    fn thinking_uses_levels_from_gemini_3_and_a_native_config_wins() {
+        let mut req = chat("gemini-3.8-flash", vec![Message::text(Role::User, "hi")]);
+        req.thinking = Some(Thinking::Max);
+        let wire = request_to_gemini(&req);
+        assert_eq!(
+            wire["generationConfig"]["thinkingConfig"],
+            json!({ "thinkingLevel": "high" })
+        );
+
+        // An unversioned alias gets a budget, which every generation accepts.
+        req.model = "gemini-flash-latest".into();
+        let wire = request_to_gemini(&req);
+        assert_eq!(
+            wire["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            24576
+        );
+
+        // Anthropic thinking: budget becomes a level, visible thinking asks for summaries.
+        let mut anthropic = chat("gemini-4-carbon", vec![Message::text(Role::User, "hi")]);
+        anthropic.extra.insert(
+            "thinking".into(),
+            json!({ "type": "enabled", "budget_tokens": 2048 }),
+        );
+        let wire = request_to_gemini(&anthropic);
+        assert_eq!(
+            wire["generationConfig"]["thinkingConfig"],
+            json!({ "thinkingLevel": "medium", "includeThoughts": true })
+        );
+        assert!(wire.get("thinking").is_none());
+
+        anthropic.extra.insert(
+            "generationConfig".into(),
+            json!({ "thinkingConfig": { "thinkingLevel": "xhigh" } }),
+        );
+        let wire = request_to_gemini(&anthropic);
+        assert_eq!(
+            wire["generationConfig"]["thinkingConfig"],
+            json!({ "thinkingLevel": "xhigh" })
+        );
+    }
+
+    #[test]
+    fn tools_use_json_schema_parameters() {
+        let mut req = chat("gemini-4-hydrogen", vec![Message::text(Role::User, "hi")]);
+        req.tools = vec![ToolDef {
+            name: "weather".into(),
+            description: None,
+            parameters: json!({ "type": "object", "additionalProperties": false,
+                "$schema": "http://json-schema.org/draft-07/schema#" }),
+        }];
+        let decl = request_to_gemini(&req)["tools"][0]["functionDeclarations"][0].clone();
+        assert_eq!(decl["parametersJsonSchema"]["additionalProperties"], false);
+        assert!(decl.get("parameters").is_none());
+        assert!(decl.get("description").is_none());
+    }
+
+    #[test]
+    fn empty_parts_and_contents_are_left_out() {
+        let mut empty_assistant = Message::text(Role::Assistant, "");
+        empty_assistant.content.push(ContentPart::RedactedThinking {
+            data: "foreign".into(),
+        });
+        let req = chat(
+            "gemini-4-hydrogen",
+            vec![
+                Message::text(Role::User, "hi"),
+                empty_assistant,
+                Message::text(Role::User, "again"),
+            ],
+        );
+        let contents = request_to_gemini(&req)["contents"].clone();
+        assert_eq!(contents.as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn usage_counts_thoughts_as_output_and_continuation_as_length() {
+        let resp = json!({
+            "candidates": [{ "content": { "parts": [{ "text": "x" }] }, "finishReason": "CONTINUATION" }],
+            "usageMetadata": {
+                "promptTokenCount": 10, "toolUsePromptTokenCount": 2, "candidatesTokenCount": 3,
+                "thoughtsTokenCount": 20, "cachedContentTokenCount": 4, "totalTokenCount": 35
+            }
+        });
+        let chunks = gemini_to_chunks(resp, "gemini-4-carbon");
+        assert!(chunks.iter().any(|c| matches!(
+            c,
+            StreamChunk::Finish {
+                reason: FinishReason::Length,
+                ..
+            }
+        )));
+        let usage = chunks.iter().find_map(|c| match c {
+            StreamChunk::Usage(u) => Some(*u),
+            _ => None,
+        });
+        let usage = usage.unwrap();
+        assert_eq!(usage.prompt_tokens, 12);
+        assert_eq!(usage.completion_tokens, 23);
+        assert_eq!(usage.total_tokens, 35);
+        assert_eq!(usage.cache_read_tokens, 4);
+        assert_eq!(
+            map_finish_reason("MISSING_THOUGHT_SIGNATURE"),
+            FinishReason::Error
+        );
+    }
+
+    #[test]
+    fn server_side_conversation_state_is_unsupported() {
+        let mut req = chat("gemini-4-hydrogen", vec![Message::text(Role::User, "hi")]);
+        req.extra
+            .insert("previous_response_id".into(), json!("resp_1"));
+        assert!(matches!(
+            ensure_supported(&req, "gemini"),
+            Err(ModelError::Unsupported(_))
+        ));
+        req.extra.insert("previous_response_id".into(), Value::Null);
+        assert!(ensure_supported(&req, "gemini").is_ok());
+    }
+
+    #[test]
+    fn model_generation_parses_versioned_ids_only() {
+        assert_eq!(gemini_generation("gemini-2.5-flash"), Some(2));
+        assert_eq!(gemini_generation("gemini-3.8-flash"), Some(3));
+        assert_eq!(gemini_generation("gemini-4-carbon"), Some(4));
+        assert_eq!(gemini_generation("gemini-flash-latest"), None);
+        assert_eq!(gemini_generation("tunedModels/my-model"), None);
+    }
+
+    #[test]
+    fn batch_body_names_the_batch_and_results_are_found() {
+        let spec = BatchSpec {
+            items: vec![llmleaf_model::BatchItem {
+                custom_id: "a".into(),
+                request: chat("gemini-4-hydrogen", vec![Message::text(Role::User, "hi")]),
+            }],
+        };
+        let body = batch_request_body(&spec, "gemini-4-hydrogen");
+        assert_eq!(body["batch"]["model"], "models/gemini-4-hydrogen");
+        assert!(body["batch"]["displayName"].is_string());
+        assert_eq!(
+            body["batch"]["inputConfig"]["requests"]["requests"][0]["metadata"]["key"],
+            "a"
+        );
+
+        let op = json!({ "response": { "inlinedResponses": { "inlinedResponses": [{ "metadata": { "key": "a" } }] } } });
+        assert_eq!(batch_inlined_responses(&op).unwrap().len(), 1);
+        let op =
+            json!({ "metadata": { "output": { "inlinedResponses": { "inlinedResponses": [] } } } });
+        assert!(batch_inlined_responses(&op).is_some());
+    }
+
+    #[test]
+    fn page_tokens_are_query_escaped() {
+        assert_eq!(query_escape("ab+/=c-_.~"), "ab%2B%2F%3Dc-_.~");
+    }
+
     #[test]
     fn builds_contents_and_generation_config() {
         let req = ChatRequest {
@@ -952,7 +1752,7 @@ mod tests {
             tool_call_id: None,
             name: None,
         };
-        let wire = message_to_gemini(&msg);
+        let wire = message_to_gemini(&msg, Some(2));
         assert_eq!(
             wire["parts"][0],
             json!({ "inlineData": { "mimeType": "image/jpeg", "data": "/9j/4AAQ" } })
@@ -987,7 +1787,7 @@ mod tests {
             thinking: None,
             extra: Default::default(),
         };
-        assert!(ensure_audio_input_supported(&req, "gemini").is_ok());
+        assert!(ensure_supported(&req, "gemini").is_ok());
         assert_eq!(
             request_to_gemini(&req)["contents"][0]["parts"][0],
             json!({
@@ -1016,7 +1816,7 @@ mod tests {
             format: "opus".into(),
         }];
         assert!(matches!(
-            ensure_audio_input_supported(&req, "gemini"),
+            ensure_supported(&req, "gemini"),
             Err(ModelError::Unsupported(message)) if message.contains("opus")
         ));
     }
@@ -1037,9 +1837,10 @@ mod tests {
             extra: Default::default(),
         };
         let wire = request_to_gemini(&req);
+        // 2.x takes a budget; the top rung is clamped to the range every 2.5 model accepts.
         assert_eq!(
             wire["generationConfig"]["thinkingConfig"]["thinkingBudget"],
-            32768
+            24576
         );
     }
 
