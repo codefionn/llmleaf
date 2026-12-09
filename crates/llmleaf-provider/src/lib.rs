@@ -255,6 +255,11 @@ pub struct ProviderCx {
     /// The inner provider then presents it as `Authorization: Bearer`, even when its static key rides a
     /// bespoke header. See [`Self::uses_oauth`].
     pub oauth: Option<Arc<OAuthClientConfig>>,
+    /// The consumer key the request runs for (its display id), set only for instances whose upstream
+    /// identity is minted per key ([`SelfIssued`]): the OAuth wrapper names it as the token's subject
+    /// and caches one upstream token per key. `None` everywhere else, so other providers never pay
+    /// for the copy.
+    pub principal: Option<String>,
 }
 
 impl ProviderCx {
@@ -369,9 +374,23 @@ pub enum OAuthGrant {
     ClientCredentials,
     /// RFC 6749 §6: trade a long-lived refresh token for a fresh access token.
     RefreshToken,
-    /// RFC 7523 §2.1: sign a JWT assertion with a private key and trade it for a token (the service
-    /// account flow).
+    /// RFC 7523 §2.1: trade a JWT assertion for a token. The assertion is either signed here with a
+    /// private key (the service-account flow) or an external identity token from
+    /// [`OAuthClientConfig::subject_token`] / [`OAuthClientConfig::subject_token_file`] (workload
+    /// identity federation, as Anthropic's token endpoint runs it).
     JwtBearer,
+    /// RFC 8693: exchange an external identity token (a Kubernetes service-account token, a CI OIDC
+    /// token, a cloud ID token) for an access token. Workload identity federation as OpenAI runs it.
+    TokenExchange,
+}
+
+/// How the token request body is encoded. RFC 6749 says form; some federation endpoints take JSON.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OAuthRequestFormat {
+    /// `application/x-www-form-urlencoded` (the RFC 6749 default).
+    Form,
+    /// `application/json`, every field a string.
+    Json,
 }
 
 /// Resolved upstream OAuth 2 client settings for one provider instance: what `[providers.oauth]`
@@ -395,6 +414,23 @@ pub struct OAuthClientConfig {
     pub private_key: Option<String>,
     /// `jwt_bearer`: the `kid` header of the assertion.
     pub key_id: Option<String>,
+    /// An external identity token, used as the `jwt_bearer` assertion or the `token_exchange`
+    /// subject token.
+    pub subject_token: Option<String>,
+    /// Path to a file holding the external identity token (a projected Kubernetes service-account
+    /// token, a CI OIDC token). Re-read on every token request, since the platform rotates it.
+    pub subject_token_file: Option<String>,
+    /// `token_exchange`: the RFC 8693 `subject_token_type` URN. `None` means
+    /// `urn:ietf:params:oauth:token-type:jwt`.
+    pub subject_token_type: Option<String>,
+    /// Extra token-request fields, sent as given (federation rule, organization, workspace ids).
+    pub extra_params: Vec<(String, String)>,
+    /// `None` uses the provider default, else [`OAuthRequestFormat::Form`].
+    pub request_format: Option<OAuthRequestFormat>,
+    /// Mint the subject token from llmleaf's own issuer (`[issuer]`) instead of reading one: llmleaf
+    /// acts as the identity provider the upstream federates with. `None` ⇒ `subject_token` /
+    /// `subject_token_file` (or no subject token at all).
+    pub self_issued: Option<SelfIssued>,
     /// Path to a JSON credentials file (`service_account` or `authorized_user` key file format). Read
     /// on each token request, so a rotated key on disk takes effect at the next refresh.
     pub credentials_file: Option<String>,
@@ -424,6 +460,15 @@ impl std::fmt::Debug for OAuthClientConfig {
             .field("subject", &self.subject)
             .field("private_key", &redact(&self.private_key))
             .field("key_id", &self.key_id)
+            .field("subject_token", &redact(&self.subject_token))
+            .field("subject_token_file", &self.subject_token_file)
+            .field("subject_token_type", &self.subject_token_type)
+            .field(
+                "extra_params",
+                &self.extra_params.iter().map(|(k, _)| k).collect::<Vec<_>>(),
+            )
+            .field("request_format", &self.request_format)
+            .field("self_issued", &self.self_issued)
             .field("credentials_file", &self.credentials_file)
             .field("scope", &self.scope)
             .field("audience", &self.audience)
@@ -444,6 +489,83 @@ pub struct OAuthDefaults {
     pub scope: Option<String>,
     /// How the provider's identity platform expects the client to authenticate.
     pub client_auth: Option<OAuthClientAuth>,
+    /// How the provider's token endpoint wants the request body encoded.
+    pub request_format: Option<OAuthRequestFormat>,
+}
+
+/// llmleaf's own token issuer (`[issuer]`), resolved: the signing material the providers crate
+/// needs to mint the identity tokens it trades upstream when llmleaf is the identity provider an
+/// upstream federates with (workload identity federation).
+#[derive(Clone, PartialEq, Eq)]
+pub struct IssuerKey {
+    /// The `iss` claim: the issuer URL registered with the upstream.
+    pub issuer: String,
+    /// JWS algorithm of [`Self::private_key`]: `"RS256"` or `"ES256"`.
+    pub algorithm: String,
+    /// The `kid` header; the upstream picks the verification key from the issuer's JWKS by it.
+    pub key_id: String,
+    /// PEM-encoded private signing key.
+    pub private_key: String,
+    /// Lifetime of each minted identity token (`exp - iat`).
+    pub token_lifetime_secs: u64,
+}
+
+impl std::fmt::Debug for IssuerKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IssuerKey")
+            .field("issuer", &self.issuer)
+            .field("algorithm", &self.algorithm)
+            .field("key_id", &self.key_id)
+            .field("private_key", &"<redacted>")
+            .field("token_lifetime_secs", &self.token_lifetime_secs)
+            .finish()
+    }
+}
+
+/// One provider instance's self-issued subject: llmleaf signs an identity token with
+/// [`IssuerKey`] whose `sub` is `llmleaf:key:<key id>` (or `llmleaf:provider:<instance>` for a
+/// call with no consumer key), then trades it upstream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelfIssued {
+    pub issuer: Arc<IssuerKey>,
+    /// The provider instance's config name, carried as the `llmleaf_provider` claim.
+    pub provider: String,
+    /// The token's `aud` claim. `None` ⇒ omitted.
+    pub audience: Option<String>,
+    /// Per-key token-request fields (e.g. a federation rule or service account per team), first
+    /// match wins, layered over [`OAuthClientConfig::extra_params`].
+    pub key_params: Vec<OAuthKeyParams>,
+}
+
+/// Token-request fields for the consumer keys matching [`Self::keys`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct OAuthKeyParams {
+    /// Key display ids; a trailing `*` matches by prefix.
+    pub keys: Vec<String>,
+    pub extra_params: Vec<(String, String)>,
+}
+
+impl OAuthKeyParams {
+    pub fn matches(&self, key: &str) -> bool {
+        self.keys
+            .iter()
+            .any(|pattern| match pattern.strip_suffix('*') {
+                Some(prefix) => key.starts_with(prefix),
+                None => pattern == key,
+            })
+    }
+}
+
+impl std::fmt::Debug for OAuthKeyParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthKeyParams")
+            .field("keys", &self.keys)
+            .field(
+                "extra_params",
+                &self.extra_params.iter().map(|(k, _)| k).collect::<Vec<_>>(),
+            )
+            .finish()
+    }
 }
 
 /// The set of provider instances available to a node, keyed by their config name.

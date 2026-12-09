@@ -60,6 +60,7 @@ pub(crate) fn google_oauth_defaults() -> OAuthDefaults {
         token_url: Some("https://oauth2.googleapis.com/token".into()),
         scope: Some("https://www.googleapis.com/auth/cloud-platform".into()),
         client_auth: Some(OAuthClientAuth::Post),
+        request_format: None,
     }
 }
 

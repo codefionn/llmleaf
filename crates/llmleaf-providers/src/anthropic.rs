@@ -44,7 +44,7 @@ use llmleaf_model::{
     BatchSpec, BatchStatus, ChatRequest, ContentPart, FinishReason, Message, Modality, ModelError,
     ModelInfo, ResponseStream, Role, StreamChunk, Thinking, ToolCallDelta, ToolChoice, Usage,
 };
-use llmleaf_provider::{Provider, ProviderCx};
+use llmleaf_provider::{OAuthDefaults, OAuthRequestFormat, Provider, ProviderCx};
 use serde_json::{json, Map, Value};
 
 use std::sync::Arc;
@@ -169,11 +169,17 @@ impl AnthropicProvider {
         let version = cx
             .setting_str("anthropic_version")
             .unwrap_or(DEFAULT_VERSION);
-        let mut req = req.header("anthropic-version", version);
-        if let Some(cred) = &cx.credential {
-            req = req.header("x-api-key", cred);
-        }
-        req
+        with_credential(req.header("anthropic-version", version), cx)
+    }
+}
+
+/// Attach the credential: a static API key rides `x-api-key`; an OAuth access token from workload
+/// identity federation (`[providers.oauth]`) goes as `Authorization: Bearer` with no `x-api-key`.
+fn with_credential(req: HttpRequest, cx: &ProviderCx) -> HttpRequest {
+    match &cx.credential {
+        Some(token) if cx.uses_oauth() => req.bearer(token),
+        Some(key) => req.header("x-api-key", key),
+        None => req,
     }
 }
 
@@ -181,6 +187,18 @@ impl AnthropicProvider {
 impl Provider for AnthropicProvider {
     fn name(&self) -> &str {
         "anthropic"
+    }
+
+    /// Workload identity federation: the Claude API trades an external identity token (the
+    /// RFC 7523 `jwt_bearer` grant, JSON body) for a short-lived bearer at `{endpoint}/v1/oauth/token`.
+    /// The federation rule fixes the scope, so none is requested.
+    fn oauth_defaults(&self, cx: &ProviderCx) -> Option<OAuthDefaults> {
+        Some(OAuthDefaults {
+            token_url: Some(format!("{}/v1/oauth/token", self.endpoint(cx))),
+            scope: None,
+            client_auth: None,
+            request_format: Some(OAuthRequestFormat::Json),
+        })
     }
 
     /// Enumerate Anthropic's catalog via `GET /v1/models` (the same `x-api-key` + `anthropic-version`
@@ -229,9 +247,7 @@ impl Provider for AnthropicProvider {
         if !betas.is_empty() {
             http_req = http_req.header("anthropic-beta", betas.join(","));
         }
-        if let Some(cred) = &cx.credential {
-            http_req = http_req.header("x-api-key", cred);
-        }
+        let http_req = with_credential(http_req, cx);
 
         if use_stream {
             let resp = send_checked(&*self.http, http_req).await?;

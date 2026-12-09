@@ -119,7 +119,10 @@ inbound mutation surface — nothing reaches in to change runtime state.
   under the *same* `x-admin-token`: with the admin token it adds each model's provider/fallback chain
   and node-local health (an `endpoints` array); without it, the public view exposes only ids,
   capabilities, and pricing — never provider identity or topology (P2/P7). It remains read-only and
-  pulls nothing in; it is a view, not a mutation surface.
+  pulls nothing in; it is a view, not a mutation surface. With `[issuer] serve_discovery` the node
+  also serves its OIDC discovery document and JWKS under the issuer URL's path, so an upstream that
+  federates with llmleaf can fetch its public signing keys: rendered once at startup, public keys
+  only, read-only.
 - **Bolt-ons** (a pattern, not a component): the pushed event stream and the pulled control
   endpoints are deliberately rich enough that whole capabilities bolt on without touching the core.
   Bolt-ons come in two couplings:

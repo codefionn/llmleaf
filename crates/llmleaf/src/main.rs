@@ -65,6 +65,19 @@ async fn main() -> ExitCode {
     // enable a second rustls provider through development-only dependencies.
     let _ = compio::rustls::crypto::ring::default_provider().install_default();
 
+    // `llmleaf issuer-jwks [config]`: print the `[issuer]` public JWKS for uploading to an
+    // upstream's federation issuer, then exit. Runs before logging is set up, so stdout carries
+    // only the JWKS and can be redirected into a file.
+    if std::env::args().nth(1).as_deref() == Some("issuer-jwks") {
+        return match print_issuer_jwks() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("llmleaf issuer-jwks: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -82,7 +95,7 @@ async fn main() -> ExitCode {
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let config = load_config()?;
+    let config = load_config(std::env::args().nth(1))?;
 
     // Build the registry from config. The binary owns the `kind` → implementation mapping, and wires
     // the production transports (reqwest for HTTP, tungstenite for realtime) into every provider — the
@@ -182,12 +195,23 @@ async fn wait_for_shutdown() {
     }
 }
 
+fn print_issuer_jwks() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let config = load_config(std::env::args().nth(2))?;
+    let issuer = config
+        .issuer
+        .as_ref()
+        .ok_or("the config has no [issuer] section")?;
+    let jwks = llmleaf_core::issuer::jwks(issuer)?;
+    println!("{jwks:#}");
+    Ok(())
+}
+
 /// Resolve the config: an explicit path argument, else `LLMLEAF_CONFIG`, else `./llmleaf.toml`,
 /// else the embedded dev config.
-fn load_config() -> Result<Config, Box<dyn std::error::Error + Send + Sync>> {
-    let explicit = std::env::args()
-        .nth(1)
-        .or_else(|| std::env::var("LLMLEAF_CONFIG").ok());
+fn load_config(
+    path_arg: Option<String>,
+) -> Result<Config, Box<dyn std::error::Error + Send + Sync>> {
+    let explicit = path_arg.or_else(|| std::env::var("LLMLEAF_CONFIG").ok());
 
     if let Some(path) = explicit {
         tracing::info!(%path, "loading config");

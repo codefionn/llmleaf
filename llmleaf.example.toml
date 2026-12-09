@@ -177,20 +177,35 @@ settings = { project = "my-gcp-project", location = "us-central1" }
 
 # --- Upstream OAuth 2 (`[providers.oauth]`) ----------------------------------------------------------
 # Kinds whose upstream takes OAuth 2 access tokens can mint them instead of using a static
-# `credential`: vertex, gemini, azure-openai, databricks, huggingface, and llmleaf (a node running
-# `[oauth]`). Any other kind refuses the block at startup. llmleaf caches the token, refreshes it
+# `credential`: anthropic and openai (workload identity federation), vertex, gemini, azure-openai,
+# databricks, huggingface, and llmleaf (a node running `[oauth]`). Any other kind refuses the block
+# at startup. llmleaf caches the token, refreshes it
 # `refresh_skew_secs` (default 300) before expiry, keeps serving the current token if a refresh fails,
 # and fetches a new one after an upstream 401. The token goes out as `Authorization: Bearer`, also on
 # kinds whose static key uses another header (Azure `api-key`, Gemini `x-goog-api-key`).
 #
 # Fields (`env:VAR` works for client_id, client_secret, refresh_token, private_key):
-#   grant            = "client_credentials" | "refresh_token" | "jwt_bearer"
+#   grant            = "client_credentials" | "refresh_token" | "jwt_bearer" | "token_exchange"
 #                      (may be omitted with credentials_file: the file's `type` decides)
-#   token_url        = token endpoint (defaults: Google for vertex/gemini; Entra for azure-openai with
-#                      settings.tenant_id; <workspace>/oidc/v1/token for databricks; Hugging Face's)
+#   token_url        = token endpoint (defaults: <endpoint>/v1/oauth/token for anthropic;
+#                      auth.openai.com/oauth/token for openai; Google for vertex/gemini; Entra for
+#                      azure-openai with settings.tenant_id; <workspace>/oidc/v1/token for databricks;
+#                      Hugging Face's)
 #   client_id, client_secret          (client_credentials; optional for refresh_token)
 #   refresh_token                     (refresh_token)
 #   issuer, private_key, key_id, subject   (jwt_bearer: RS256 assertion, `sub` only if subject is set)
+#   subject_token | subject_token_file     (workload identity federation: the external identity
+#                      token, used as the jwt_bearer assertion or the token_exchange subject token;
+#                      the file is re-read on every exchange)
+#   subject_token_type = "jwt" (default) | "id_token" | "access_token" | a full URN (token_exchange)
+#   extra_params     = { key = "value" }  extra token-request fields (federation ids); env:VAR works
+#   request_format   = "form" | "json"    (default: json for anthropic/openai, form otherwise)
+#   self_issued      = true   mint the subject token from [issuer] (llmleaf as the identity provider);
+#                      one identity token and one upstream token per consumer key
+#   self_issued_audience = "..."          the identity token's `aud` (omitted when unset)
+#   [[providers.oauth.key_params]]        per-key fields, first match wins over extra_params:
+#     keys = ["alice", "team-a-*"]        key display ids, trailing * = prefix
+#     extra_params = { federation_rule_id = "fdrl_..." }
 #   credentials_file = Google JSON key: "service_account" runs jwt_bearer, "authorized_user" (what
 #                      `gcloud auth application-default login` writes) runs refresh_token. Re-read on
 #                      every refresh, so a rotated key file is picked up.
@@ -220,6 +235,71 @@ settings = { project = "my-gcp-project", location = "us-central1" }
 #   grant = "client_credentials"
 #   client_id = "env:AZURE_CLIENT_ID"
 #   client_secret = "env:AZURE_CLIENT_SECRET"
+#
+# Anthropic with workload identity federation. Create a service account, a federation issuer for your
+# identity provider, and a federation rule in the Claude Console; the rule fixes the scope
+# (workspace:inference covers Messages and Models; batches and files need workspace:developer).
+# Anthropic exchanges a token carrying a `jti` only once, so the platform must rotate the file before
+# llmleaf's next exchange (~55 minutes), or turn off the rule's jti check.
+#   [[providers]]
+#   name = "anthropic-wif"
+#   kind = "anthropic"
+#   [providers.oauth]
+#   grant = "jwt_bearer"
+#   subject_token_file = "/var/run/secrets/anthropic/token"   # e.g. a projected k8s SA token
+#   extra_params = { federation_rule_id = "fdrl_...", organization_id = "00000000-...", workspace_id = "wrkspc_..." }
+#
+# OpenAI with workload identity federation (RFC 8693 token exchange). A GCP metadata ID token is an
+# "id_token"; Kubernetes, GitHub Actions, and Entra tokens are "jwt" (the default).
+#   [[providers]]
+#   name = "openai-wif"
+#   kind = "openai"
+#   [providers.oauth]
+#   grant = "token_exchange"
+#   subject_token_file = "/var/run/secrets/openai/token"
+#   extra_params = { identity_provider_id = "env:OPENAI_IDENTITY_PROVIDER_ID", service_account_id = "env:OPENAI_SERVICE_ACCOUNT_ID" }
+#
+# llmleaf as its own identity provider. Agents authenticate to llmleaf with their keys; llmleaf signs a
+# token per key (sub = "llmleaf:key:<key id>", plus llmleaf_key / llmleaf_provider claims) and
+# exchanges it upstream, so each key can map to its own upstream service account.
+#
+# Upstream setup (Anthropic): create a federation issuer with issuer_url = the `issuer` below and
+# either jwks = { type = "inline", keys = <output of `llmleaf issuer-jwks`> } or, with
+# serve_discovery = true, jwks = { type = "discovery" }. Then add a rule per service account matching
+# e.g. subject_prefix = "llmleaf:key:team-a-*". OpenAI: add an OIDC identity provider with the same
+# issuer and either the uploaded JWKS or discovery, and map `sub` to a service account.
+#
+# Rotating the key: add the new public key to extra_jwks (or the uploaded JWKS) first, wait for the
+# upstream to pick it up (~15 minutes with discovery), then switch signing_key.
+#   [issuer]
+#   issuer = "https://llmleaf.example.com"     # the `iss` claim; must be public HTTPS for discovery
+#   signing_key_file = "/etc/llmleaf/issuer.pem"
+#   # or signing_key = "env:LLMLEAF_ISSUER_KEY"   (PEM; RSA, or P-256 EC in PKCS#8:
+#   #   openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out issuer.pem)
+#   # key_id = "llmleaf-2026-12"               default: the key's RFC 7638 thumbprint
+#   # token_lifetime_secs = 1800               identity token lifetime (60..86400)
+#   # serve_discovery = true                   serve <issuer path>/.well-known/{openid-configuration,jwks.json}
+#   # extra_jwks = [{ kty = "RSA", kid = "old", n = "...", e = "AQAB" }]
+#
+#   [[providers]]
+#   name = "claude"
+#   kind = "anthropic"
+#   [providers.oauth]
+#   grant = "jwt_bearer"
+#   self_issued = true
+#   extra_params = { federation_rule_id = "fdrl_default", organization_id = "00000000-..." }
+#   [[providers.oauth.key_params]]
+#   keys = ["team-a-*"]
+#   extra_params = { federation_rule_id = "fdrl_team_a" }
+#
+#   [[providers]]
+#   name = "openai"
+#   kind = "openai"
+#   [providers.oauth]
+#   grant = "token_exchange"
+#   self_issued = true
+#   self_issued_audience = "https://api.openai.com"   # whatever the upstream provider expects
+#   extra_params = { identity_provider_id = "...", service_account_id = "..." }
 #
 # Databricks with a service principal (OAuth M2M; the token URL comes from the endpoint's host):
 #   [[providers]]

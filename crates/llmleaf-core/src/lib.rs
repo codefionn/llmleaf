@@ -20,6 +20,8 @@ pub mod compat;
 pub mod config;
 pub mod engine;
 pub mod events;
+#[cfg(feature = "oauth")]
+pub mod issuer;
 pub mod keys;
 #[cfg(feature = "oauth")]
 pub mod oauth;

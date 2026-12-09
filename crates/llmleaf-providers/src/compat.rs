@@ -16,7 +16,8 @@ use llmleaf_model::{
     TranscriptionResponse, VoiceInfo,
 };
 use llmleaf_provider::{
-    OAuthClientAuth, OAuthDefaults, Provider, ProviderCx, RealtimeParams, RealtimePeer,
+    OAuthClientAuth, OAuthDefaults, OAuthRequestFormat, Provider, ProviderCx, RealtimeParams,
+    RealtimePeer,
 };
 use serde_json::{json, Map, Value};
 
@@ -60,6 +61,8 @@ pub enum BrandOAuth {
     Databricks,
     /// Hugging Face OAuth apps: `huggingface.co/oauth/token`.
     HuggingFace,
+    /// OpenAI workload identity federation: an RFC 8693 token exchange at `auth.openai.com`.
+    OpenAi,
     /// Accepts OAuth 2 bearers but brings no defaults: the operator names the token endpoint.
     Generic,
 }
@@ -395,6 +398,9 @@ impl Brand {
             // brand default (an operator can pin it back with `chat_api`).
             "openai" => Brand {
                 realtime_native: true,
+                // Workload identity federation: an external identity token (Kubernetes, CI, a cloud
+                // ID token) exchanged for a short-lived API token at auth.openai.com.
+                oauth: BrandOAuth::OpenAi,
                 models_api: true,
                 batch_flavor: BatchFlavor::OpenAi,
                 chat_api: ChatApi::Responses,
@@ -1634,6 +1640,7 @@ impl Provider for OpenAiCompatProvider {
                     }),
                 scope: Some("https://cognitiveservices.azure.com/.default".into()),
                 client_auth: Some(OAuthClientAuth::Post),
+                request_format: None,
             }),
             BrandOAuth::Databricks => Some(OAuthDefaults {
                 // The workspace issues its own tokens: `https://<workspace>/oidc/v1/token`.
@@ -1644,11 +1651,20 @@ impl Provider for OpenAiCompatProvider {
                     .map(|origin| format!("{origin}/oidc/v1/token")),
                 scope: Some("all-apis".into()),
                 client_auth: Some(OAuthClientAuth::Basic),
+                request_format: None,
             }),
             BrandOAuth::HuggingFace => Some(OAuthDefaults {
                 token_url: Some("https://huggingface.co/oauth/token".into()),
                 scope: None,
                 client_auth: None,
+                request_format: None,
+            }),
+            BrandOAuth::OpenAi => Some(OAuthDefaults {
+                // Workload identity federation: an RFC 8693 token exchange with a JSON body.
+                token_url: Some("https://auth.openai.com/oauth/token".into()),
+                scope: None,
+                client_auth: None,
+                request_format: Some(OAuthRequestFormat::Json),
             }),
         }
     }

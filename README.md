@@ -60,9 +60,9 @@ Please use web sockets, it fixes latency and prompt caching issues.
 ### Upstream OAuth 2
 
 Providers whose upstream takes OAuth 2 access tokens can authenticate with them instead of a static
-key: Azure OpenAI (Microsoft Entra ID), Vertex AI and the Gemini API (Google service accounts or
-user credentials), Databricks (OAuth M2M), Hugging Face (OAuth apps), and another llmleaf node that
-validates JWTs with `[oauth]`. Add a `[providers.oauth]` block and llmleaf mints the token,
+key: Anthropic and OpenAI (workload identity federation), Azure OpenAI (Microsoft Entra ID), Vertex
+AI and the Gemini API (Google service accounts or user credentials), Databricks (OAuth M2M), Hugging
+Face (OAuth apps), and another llmleaf node that validates JWTs with `[oauth]`. Add a `[providers.oauth]` block and llmleaf mints the token,
 caches it, and refreshes it before it expires. The kind fills in its identity platform's token
 endpoint and scope, so the block usually holds only your client credentials:
 
@@ -79,9 +79,56 @@ client_id = "env:AZURE_CLIENT_ID"
 client_secret = "env:AZURE_CLIENT_SECRET"
 ```
 
-Grants: `client_credentials`, `refresh_token` (a rotated refresh token is kept), and `jwt_bearer`
-(an RS256 assertion, the service-account flow). A Google JSON key file works as is:
-`credentials_file = "/etc/llmleaf/sa.json"`. A kind that only takes static keys refuses the block at
+Grants: `client_credentials`, `refresh_token` (a rotated refresh token is kept), `jwt_bearer` (an
+RS256 assertion signed here, or an external identity token passed through), and `token_exchange`
+(RFC 8693). A Google JSON key file works as is: `credentials_file = "/etc/llmleaf/sa.json"`.
+
+Workload identity federation trades a token your platform already issues (a Kubernetes projected
+service-account token, a GitHub Actions OIDC token, a cloud ID token) for a short-lived Anthropic or
+OpenAI API token, so no API key is stored anywhere. llmleaf re-reads `subject_token_file` on every
+exchange, so the platform's rotation is picked up:
+
+```toml
+[[providers]]
+name = "anthropic"
+kind = "anthropic"
+
+[providers.oauth]
+grant = "jwt_bearer"
+subject_token_file = "/var/run/secrets/anthropic/token"
+extra_params = { federation_rule_id = "fdrl_...", organization_id = "..." }
+```
+
+OpenAI takes `grant = "token_exchange"` with `extra_params = { identity_provider_id = "...",
+service_account_id = "..." }`.
+
+llmleaf can also be the identity provider itself. With an `[issuer]` section it signs a short-lived
+token for each consumer key (`sub = "llmleaf:key:<key id>"`) and trades it upstream, so agents keep
+using their llmleaf keys while each key acts as its own upstream service account:
+
+```toml
+[issuer]
+issuer = "https://llmleaf.example.com"
+signing_key_file = "/etc/llmleaf/issuer.pem"   # RSA or P-256 (PKCS#8)
+serve_discovery = true                          # optional: serve /.well-known/openid-configuration
+
+[[providers]]
+name = "claude"
+kind = "anthropic"
+
+[providers.oauth]
+grant = "jwt_bearer"
+self_issued = true
+extra_params = { federation_rule_id = "fdrl_default", organization_id = "..." }
+
+[[providers.oauth.key_params]]          # a different rule (service account) for team A
+keys = ["team-a-*"]
+extra_params = { federation_rule_id = "fdrl_team_a" }
+```
+
+Register the issuer upstream with the JWKS from `llmleaf issuer-jwks [config]`, or, with
+`serve_discovery`, let the upstream fetch it from llmleaf (it must then be reachable over public
+HTTPS). A kind that only takes static keys refuses the block at
 startup. `llmleaf.example.toml` lists every field.
 
 ## Quick start

@@ -185,6 +185,7 @@ fn build_config(
         keys,
         control: Default::default(),
         oauth: Default::default(),
+        issuer: None,
     }
 }
 

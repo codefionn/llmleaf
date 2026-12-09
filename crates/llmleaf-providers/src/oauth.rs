@@ -10,9 +10,17 @@
 //! Supported grants:
 //!   - `client_credentials` (RFC 6749 §4.4), with `client_secret_basic` or `client_secret_post`;
 //!   - `refresh_token` (RFC 6749 §6), keeping a rotated refresh token the endpoint hands back;
-//!   - `jwt_bearer` (RFC 7523 §2.1), an RS256 assertion signed with a private key: the service-account
-//!     flow. A Google-format JSON `credentials_file` (`service_account` or `authorized_user`) fills in
-//!     the fields of the matching grant.
+//!   - `jwt_bearer` (RFC 7523 §2.1), either an RS256 assertion signed with a private key (the
+//!     service-account flow) or an external identity token passed through as the assertion
+//!     (Anthropic's workload identity federation). A Google-format JSON `credentials_file`
+//!     (`service_account` or `authorized_user`) fills in the fields of the matching grant;
+//!   - `token_exchange` (RFC 8693), trading an external identity token for an access token (OpenAI's
+//!     workload identity federation).
+//!
+//! Workload identity federation reads the external token from `subject_token` or, re-read on each
+//! request, `subject_token_file` (a projected Kubernetes service-account token, a CI OIDC token).
+//! `extra_params` carries the federation ids, and a JSON request body is available for endpoints
+//! that take one.
 //!
 //! ## The hot path
 //!
@@ -31,6 +39,7 @@
 //! revoked before its `expires_in` is replaced on the next request. The age floor keeps an upstream that
 //! rejects every token (a missing role assignment, say) from turning each request into a token request.
 
+use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -43,8 +52,8 @@ use llmleaf_model::{
     VoiceInfo,
 };
 use llmleaf_provider::{
-    Health, OAuthClientAuth, OAuthClientConfig, OAuthDefaults, OAuthGrant, Provider, ProviderCx,
-    RealtimeParams, RealtimePeer,
+    Health, OAuthClientAuth, OAuthClientConfig, OAuthDefaults, OAuthGrant, OAuthRequestFormat,
+    Provider, ProviderCx, RealtimeParams, RealtimePeer, SelfIssued,
 };
 use serde_json::{json, Value};
 
@@ -61,6 +70,7 @@ const ASSERTION_LIFETIME_SECS: u64 = 3600;
 pub const MIN_TOKEN_AGE_BEFORE_INVALIDATE: Duration = Duration::from_secs(60);
 
 const JWT_BEARER_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
+const TOKEN_EXCHANGE_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
 
 /// Longest token-endpoint error body quoted in an error message.
 const MAX_ERROR_EXCERPT: usize = 512;
@@ -69,6 +79,22 @@ const MAX_ERROR_EXCERPT: usize = 512;
 pub struct OAuthProvider {
     inner: Arc<dyn Provider>,
     http: Arc<dyn HttpTransport>,
+    /// One token slot per upstream identity. Every call shares the `""` slot unless the instance
+    /// mints its identity per consumer key (`self_issued`): then each key has its own slot, since the
+    /// upstream token acts for that key's service account. The hot path takes the read lock and bumps
+    /// an `Arc`; a write happens only the first time a key is seen.
+    slots: RwLock<HashMap<String, Arc<TokenSlot>>>,
+    /// The `""` slot, held outside the map so instances without per-key identities skip the lock
+    /// and the hash.
+    shared: Arc<TokenSlot>,
+}
+
+/// Prune token slots once the map grows past this many (see [`OAuthProvider::slot`]).
+const SLOT_PRUNE_THRESHOLD: usize = 1024;
+
+/// One upstream identity's token and its single-flight refresh guard.
+#[derive(Default)]
+struct TokenSlot {
     cache: RwLock<Option<CachedToken>>,
     /// Single-flight guard for token requests. `tokio::sync::Mutex` needs no Tokio runtime, so it
     /// works on the Compio data plane too.
@@ -98,16 +124,7 @@ fn same_config(a: &Arc<OAuthClientConfig>, b: &Arc<OAuthClientConfig>) -> bool {
     Arc::ptr_eq(a, b) || **a == **b
 }
 
-impl OAuthProvider {
-    pub fn new(inner: Arc<dyn Provider>, http: Arc<dyn HttpTransport>) -> Self {
-        OAuthProvider {
-            inner,
-            http,
-            cache: RwLock::new(None),
-            refresh: tokio::sync::Mutex::new(()),
-        }
-    }
-
+impl TokenSlot {
     /// The cached token for `cfg`, if `now` is before its refresh point (`fresh`) or its expiry.
     fn cached(&self, cfg: &Arc<OAuthClientConfig>, now: Instant, fresh: bool) -> Option<String> {
         let guard = self.cache.read().unwrap_or_else(|p| p.into_inner());
@@ -162,33 +179,87 @@ impl OAuthProvider {
         }
     }
 
+    /// Whether the slot holds nothing worth keeping: no token, or an expired one with no rotated
+    /// refresh token.
+    fn is_spent(&self, now: Instant) -> bool {
+        let guard = self.cache.read().unwrap_or_else(|p| p.into_inner());
+        guard
+            .as_ref()
+            .is_none_or(|c| c.expires_at <= now && c.rotated_refresh_token.is_none())
+    }
+}
+
+/// The slot key for a call: the consumer key for a per-key (`self_issued`) identity, else `""`.
+fn slot_key<'a>(cx: &'a ProviderCx, cfg: &OAuthClientConfig) -> &'a str {
+    match (&cfg.self_issued, &cx.principal) {
+        (Some(_), Some(principal)) => principal,
+        _ => "",
+    }
+}
+
+impl OAuthProvider {
+    pub fn new(inner: Arc<dyn Provider>, http: Arc<dyn HttpTransport>) -> Self {
+        OAuthProvider {
+            inner,
+            http,
+            slots: RwLock::new(HashMap::new()),
+            shared: Arc::default(),
+        }
+    }
+
+    fn slot(&self, key: &str) -> Arc<TokenSlot> {
+        if key.is_empty() {
+            return self.shared.clone();
+        }
+        if let Some(slot) = self
+            .slots
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(key)
+        {
+            return slot.clone();
+        }
+        let mut slots = self.slots.write().unwrap_or_else(|p| p.into_inner());
+        if slots.len() >= SLOT_PRUNE_THRESHOLD && !slots.contains_key(key) {
+            // Keys come and go with the roster; drop slots nobody is using that hold no live token.
+            let now = Instant::now();
+            slots.retain(|_, slot| Arc::strong_count(slot) > 1 || !slot.is_spent(now));
+        }
+        slots.entry(key.to_string()).or_default().clone()
+    }
+
     /// A current access token for `cfg`, from the cache or a token request.
     async fn token(
         &self,
         cx: &ProviderCx,
         cfg: &Arc<OAuthClientConfig>,
     ) -> Result<String, ModelError> {
-        if let Some(token) = self.cached(cfg, Instant::now(), true) {
+        let slot = self.slot(slot_key(cx, cfg));
+        if let Some(token) = slot.cached(cfg, Instant::now(), true) {
             return Ok(token);
         }
-        let _guard = match self.refresh.try_lock() {
+        let _guard = match slot.refresh.try_lock() {
             Ok(guard) => guard,
             Err(_) => {
                 // Another request is refreshing; a still-valid token serves meanwhile.
-                if let Some(token) = self.cached(cfg, Instant::now(), false) {
+                if let Some(token) = slot.cached(cfg, Instant::now(), false) {
                     return Ok(token);
                 }
-                self.refresh.lock().await
+                slot.refresh.lock().await
             }
         };
         let started = Instant::now();
-        if let Some(token) = self.cached(cfg, started, true) {
+        if let Some(token) = slot.cached(cfg, started, true) {
             return Ok(token);
         }
         let defaults = self.inner.oauth_defaults(cx).unwrap_or_default();
-        let rotated = self.rotated_refresh_token(cfg);
+        let rotated = slot.rotated_refresh_token(cfg);
+        let principal = cx
+            .principal
+            .as_deref()
+            .filter(|_| cfg.self_issued.is_some());
         let result = async {
-            let request = token_request(cfg, &defaults, rotated, unix_now())?;
+            let request = token_request_for(cfg, &defaults, rotated, unix_now(), principal)?;
             let url = request.url.clone();
             let value = post_json(&*self.http, request)
                 .await
@@ -200,11 +271,11 @@ impl OAuthProvider {
             Ok(issued) => {
                 let token = issued.access_token.clone();
                 // Count the lifetime from before the request, so the cache never outlives the token.
-                self.store(cfg, issued, started);
+                slot.store(cfg, issued, started);
                 tracing::debug!(provider = self.inner.name(), "minted upstream OAuth token");
                 Ok(token)
             }
-            Err(error) => match self.cached(cfg, Instant::now(), false) {
+            Err(error) => match slot.cached(cfg, Instant::now(), false) {
                 Some(token) => {
                     tracing::warn!(provider = self.inner.name(), %error,
                         "upstream OAuth token refresh failed; using the current token until it expires");
@@ -229,7 +300,7 @@ impl OAuthProvider {
     /// React to the inner call's outcome: an upstream `401` drops the token so the next call mints one.
     fn observe<T>(&self, cx: &ProviderCx, result: &Result<T, ModelError>) {
         if let (Some(cfg), Err(ModelError::Upstream { status: 401, .. })) = (&cx.oauth, result) {
-            self.invalidate(cfg);
+            self.slot(slot_key(cx, cfg)).invalidate(cfg);
         }
     }
 }
@@ -367,13 +438,25 @@ fn sign_assertion(
         .map_err(|e| config_error(format_args!("signing the JWT assertion: {e}")))
 }
 
-/// Build the token request for `cfg`, filling gaps from the credentials file and the provider's
-/// defaults. Pure apart from reading the credentials file, so it is unit-tested directly.
+#[cfg(test)]
 fn token_request(
     cfg: &OAuthClientConfig,
     defaults: &OAuthDefaults,
     rotated_refresh_token: Option<String>,
     now: u64,
+) -> Result<HttpRequest, ModelError> {
+    token_request_for(cfg, defaults, rotated_refresh_token, now, None)
+}
+
+/// Build the token request for `cfg`, filling gaps from the credentials file and the provider's
+/// defaults. `principal` is the consumer key a `self_issued` identity token is minted for. Pure
+/// apart from reading the credentials or subject token file, so it is unit-tested directly.
+fn token_request_for(
+    cfg: &OAuthClientConfig,
+    defaults: &OAuthDefaults,
+    rotated_refresh_token: Option<String>,
+    now: u64,
+    principal: Option<&str>,
 ) -> Result<HttpRequest, ModelError> {
     let file = match cfg.credentials_file.as_deref() {
         Some(path) => load_credentials_file(path)?,
@@ -430,6 +513,23 @@ fn token_request(
                 push("scope", scope.clone());
             }
         }
+        // Workload identity federation (Anthropic's form): the external identity token is the
+        // assertion as is.
+        OAuthGrant::JwtBearer if has_subject_token(cfg) => {
+            push("grant_type", JWT_BEARER_GRANT_TYPE.into());
+            push("assertion", subject_token(cfg, principal, now)?);
+        }
+        OAuthGrant::TokenExchange => {
+            push("grant_type", TOKEN_EXCHANGE_GRANT_TYPE.into());
+            push("subject_token", subject_token(cfg, principal, now)?);
+            push(
+                "subject_token_type",
+                subject_token_type_urn(cfg.subject_token_type.as_deref()),
+            );
+            if let Some(scope) = &scope {
+                push("scope", scope.clone());
+            }
+        }
         OAuthGrant::JwtBearer => {
             let issuer = required(cfg.issuer.clone().or(file.issuer), "issuer")?;
             let key = required(cfg.private_key.clone().or(file.private_key), "private_key")?;
@@ -452,6 +552,9 @@ fn token_request(
     }
     if let Some(resource) = &cfg.resource {
         push("resource", resource.clone());
+    }
+    for (key, value) in extra_params(cfg, principal) {
+        push(key, value.to_string());
     }
 
     let mut request = HttpRequest::post(&token_url).header("Accept", "application/json");
@@ -480,7 +583,152 @@ fn token_request(
         (Some(id), None) if !client_auth_needed => form.push(("client_id".into(), id)),
         _ => {}
     }
-    Ok(request.form(form))
+    let format = cfg
+        .request_format
+        .or(defaults.request_format)
+        .unwrap_or(OAuthRequestFormat::Form);
+    Ok(match format {
+        OAuthRequestFormat::Form => request.form(form),
+        OAuthRequestFormat::Json => request.json(Value::Object(
+            form.into_iter()
+                .map(|(k, v)| (k, Value::String(v)))
+                .collect(),
+        )),
+    })
+}
+
+fn has_subject_token(cfg: &OAuthClientConfig) -> bool {
+    cfg.self_issued.is_some() || cfg.subject_token.is_some() || cfg.subject_token_file.is_some()
+}
+
+/// `extra_params`, with the first `key_params` entry matching `principal` layered on top.
+fn extra_params<'a>(
+    cfg: &'a OAuthClientConfig,
+    principal: Option<&str>,
+) -> Vec<(&'a str, &'a str)> {
+    let mut params: Vec<(&str, &str)> = cfg
+        .extra_params
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let overrides = cfg
+        .self_issued
+        .as_ref()
+        .zip(principal)
+        .and_then(|(si, key)| si.key_params.iter().find(|e| e.matches(key)));
+    for (key, value) in overrides.into_iter().flat_map(|e| &e.extra_params) {
+        match params.iter_mut().find(|(k, _)| k == key) {
+            Some(slot) => slot.1 = value,
+            None => params.push((key, value)),
+        }
+    }
+    params
+}
+
+/// The subject token: minted by llmleaf's own issuer (`self_issued`), or read from config.
+fn subject_token(
+    cfg: &OAuthClientConfig,
+    principal: Option<&str>,
+    now: u64,
+) -> Result<String, ModelError> {
+    match &cfg.self_issued {
+        Some(si) => sign_self_issued(si, principal, now),
+        None => load_subject_token(cfg),
+    }
+}
+
+/// Mint an identity token as llmleaf's `[issuer]`: `sub` names the consumer key (or, for a call
+/// with none, the provider instance), and `llmleaf_key` / `llmleaf_provider` carry the same as plain
+/// claims for upstream rules that match on claims. A fresh `jti` makes each token single-use.
+fn sign_self_issued(
+    si: &SelfIssued,
+    principal: Option<&str>,
+    now: u64,
+) -> Result<String, ModelError> {
+    use jsonwebtoken::{Algorithm, EncodingKey, Header};
+    let key = &si.issuer;
+    let algorithm: Algorithm = key.algorithm.parse().map_err(|_| {
+        config_error(format_args!(
+            "unsupported issuer algorithm '{}'",
+            key.algorithm
+        ))
+    })?;
+    let encoding = match algorithm {
+        Algorithm::ES256 => EncodingKey::from_ec_pem(key.private_key.as_bytes()),
+        _ => EncodingKey::from_rsa_pem(key.private_key.as_bytes()),
+    }
+    .map_err(|e| config_error(format_args!("[issuer] signing key: {e}")))?;
+    let mut header = Header::new(algorithm);
+    header.kid = Some(key.key_id.clone());
+    header.typ = Some("JWT".into());
+    let subject = match principal {
+        Some(k) => format!("llmleaf:key:{k}"),
+        None => format!("llmleaf:provider:{}", si.provider),
+    };
+    let mut claims = serde_json::json!({
+        "iss": key.issuer,
+        "sub": subject,
+        "iat": now,
+        "nbf": now,
+        "exp": now + key.token_lifetime_secs,
+        "jti": new_jti(now),
+        "llmleaf_provider": si.provider,
+    });
+    if let Some(audience) = &si.audience {
+        claims["aud"] = Value::String(audience.clone());
+    }
+    if let Some(k) = principal {
+        claims["llmleaf_key"] = Value::String(k.to_string());
+    }
+    jsonwebtoken::encode(&header, &claims, &encoding)
+        .map_err(|e| config_error(format_args!("signing the identity token: {e}")))
+}
+
+/// A token id unique across calls and nodes. `RandomState` draws its keys from the OS once per
+/// thread and steps them per instance, so two nodes never share the sequence.
+fn new_jti(now: u64) -> String {
+    use std::hash::{BuildHasher, Hasher};
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut words = [0u64; 2];
+    for word in &mut words {
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u64(now);
+        hasher.write_u64(seq);
+        *word = hasher.finish();
+    }
+    format!("{:016x}{:016x}", words[0], words[1])
+}
+
+/// The external identity token for workload identity federation: inline (often `env:`), or read
+/// from its file on every request, because the platform that writes it (kubelet, a CI runner)
+/// rotates it in place.
+fn load_subject_token(cfg: &OAuthClientConfig) -> Result<String, ModelError> {
+    let token = match (&cfg.subject_token, &cfg.subject_token_file) {
+        (Some(token), _) => token.trim().to_string(),
+        (None, Some(path)) => std::fs::read_to_string(path)
+            .map_err(|e| config_error(format_args!("reading subject_token_file '{path}': {e}")))?
+            .trim()
+            .to_string(),
+        (None, None) => String::new(),
+    };
+    if token.is_empty() {
+        return Err(config_error(
+            "the subject token is empty (set subject_token or subject_token_file)",
+        ));
+    }
+    Ok(token)
+}
+
+/// RFC 8693 `subject_token_type`: the short names `jwt`, `id_token`, and `access_token` expand to
+/// their URNs; anything else is sent as given. Unset means `jwt`.
+fn subject_token_type_urn(kind: Option<&str>) -> String {
+    match kind.unwrap_or("jwt") {
+        "jwt" => "urn:ietf:params:oauth:token-type:jwt".into(),
+        "id_token" | "id" => "urn:ietf:params:oauth:token-type:id_token".into(),
+        "access_token" => "urn:ietf:params:oauth:token-type:access_token".into(),
+        other => other.to_string(),
+    }
 }
 
 /// Parse a successful token response. `expires_in` may be a number or (Azure AD v1) a string.
@@ -664,7 +912,13 @@ impl Provider for OAuthProvider {
 impl OAuthProvider {
     /// Edit the cached token in place (tests move its clock points instead of sleeping).
     fn with_cached(&self, f: impl FnOnce(&mut CachedToken)) {
-        let mut guard = self.cache.write().unwrap();
+        self.with_cached_for("", f);
+    }
+
+    /// Edit the cached token of one consumer key's slot (`""` is the shared slot).
+    fn with_cached_for(&self, key: &str, f: impl FnOnce(&mut CachedToken)) {
+        let slot = self.slot(key);
+        let mut guard = slot.cache.write().unwrap();
         f(guard.as_mut().expect("a token is cached"));
     }
 }
@@ -767,7 +1021,11 @@ mod tests {
     fn form(req: &HttpRequest) -> Vec<(String, String)> {
         match &req.body {
             HttpBody::Form(fields) => fields.0.clone(),
-            other => panic!("token request body is not a form: {other:?}"),
+            HttpBody::Json(Value::Object(map)) => map
+                .iter()
+                .map(|(k, v)| (k.clone(), v.as_str().expect("string field").to_string()))
+                .collect(),
+            other => panic!("token request body is neither form nor JSON object: {other:?}"),
         }
     }
 
@@ -1180,7 +1438,13 @@ mod tests {
                 "{kind} takes OAuth"
             );
         }
-        for kind in ["anthropic", "openai", "groq", "cohere"] {
+        for kind in ["anthropic", "claude", "openai"] {
+            assert!(
+                crate::build_oauth(kind, &transports).is_ok(),
+                "{kind} takes WIF tokens"
+            );
+        }
+        for kind in ["groq", "cohere", "mistral", "deepseek"] {
             let err = crate::build_oauth(kind, &transports)
                 .err()
                 .expect("refused");
@@ -1219,5 +1483,307 @@ mod tests {
                 .token_url,
             None
         );
+    }
+
+    fn temp_token_file(name: &str, token: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "llmleaf-oauth-test-{}-{name}.jwt",
+            std::process::id()
+        ));
+        std::fs::write(&path, token).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn anthropic_federation_posts_the_identity_token_as_a_json_jwt_bearer_assertion() {
+        let token_url = "https://api.anthropic.com/v1/oauth/token";
+        let up = Upstream::new(token_url, json!({"data": []}));
+        let provider = crate::build_oauth("anthropic", &up.transports()).unwrap();
+        let path = temp_token_file("anthropic", "eyJ.k8s-token-1.sig\n");
+        let cfg = OAuthClientConfig {
+            grant: Some(OAuthGrant::JwtBearer),
+            subject_token_file: Some(path.to_string_lossy().into_owned()),
+            extra_params: vec![
+                ("federation_rule_id".into(), "fdrl_1".into()),
+                ("organization_id".into(), "org-uuid".into()),
+                ("workspace_id".into(), "wrkspc_1".into()),
+            ],
+            refresh_skew_secs: 300,
+            ..OAuthClientConfig::default()
+        };
+        let cx = ProviderCx {
+            oauth: Some(Arc::new(cfg)),
+            ..ProviderCx::default()
+        };
+
+        provider
+            .models(&cx)
+            .await
+            .expect("listing with a federated token");
+        std::fs::remove_file(&path).unwrap();
+
+        let token = &up.token_requests()[0];
+        assert!(
+            matches!(token.body, HttpBody::Json(_)),
+            "Anthropic takes a JSON body"
+        );
+        assert_eq!(
+            field(token, "grant_type").as_deref(),
+            Some(JWT_BEARER_GRANT_TYPE)
+        );
+        assert_eq!(
+            field(token, "assertion").as_deref(),
+            Some("eyJ.k8s-token-1.sig")
+        );
+        assert_eq!(
+            field(token, "federation_rule_id").as_deref(),
+            Some("fdrl_1")
+        );
+        assert_eq!(field(token, "organization_id").as_deref(), Some("org-uuid"));
+        assert_eq!(field(token, "workspace_id").as_deref(), Some("wrkspc_1"));
+        assert_eq!(
+            field(token, "scope"),
+            None,
+            "the federation rule fixes the scope"
+        );
+        assert_eq!(
+            header(token, "authorization"),
+            None,
+            "no client authentication"
+        );
+
+        let req = &up.upstream_requests()[0];
+        assert_eq!(
+            header(req, "authorization").as_deref(),
+            Some("Bearer tok-1")
+        );
+        assert_eq!(header(req, "x-api-key"), None);
+        assert!(header(req, "anthropic-version").is_some());
+    }
+
+    #[tokio::test]
+    async fn a_subject_token_file_is_reread_on_every_exchange() {
+        let up = Upstream::new("https://auth.openai.com/oauth/token", json!({"data": []}));
+        let provider = wrapped("openai", &up.transports());
+        let path = temp_token_file("reread", "id-token-1");
+        let cfg = OAuthClientConfig {
+            grant: Some(OAuthGrant::TokenExchange),
+            subject_token_file: Some(path.to_string_lossy().into_owned()),
+            refresh_skew_secs: 300,
+            ..OAuthClientConfig::default()
+        };
+        let cx = cx_with(cfg, "https://api.openai.com/v1");
+
+        provider.models(&cx).await.unwrap();
+        std::fs::write(&path, "id-token-2").unwrap();
+        provider.with_cached(|c| c.refresh_at = Instant::now() - Duration::from_secs(1));
+        provider.models(&cx).await.unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        let tokens = up.token_requests();
+        assert_eq!(
+            field(&tokens[0], "subject_token").as_deref(),
+            Some("id-token-1")
+        );
+        assert_eq!(
+            field(&tokens[1], "subject_token").as_deref(),
+            Some("id-token-2")
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_federation_is_an_rfc8693_json_token_exchange() {
+        let up = Upstream::new("https://auth.openai.com/oauth/token", json!({"data": []}));
+        let provider = crate::build_oauth("openai", &up.transports()).unwrap();
+        let cfg = OAuthClientConfig {
+            grant: Some(OAuthGrant::TokenExchange),
+            subject_token: Some("gcp-id-token".into()),
+            subject_token_type: Some("id_token".into()),
+            extra_params: vec![
+                ("identity_provider_id".into(), "idp-123".into()),
+                ("service_account_id".into(), "sa-456".into()),
+            ],
+            refresh_skew_secs: 300,
+            ..OAuthClientConfig::default()
+        };
+        let cx = cx_with(cfg, "https://api.openai.com/v1");
+
+        provider.models(&cx).await.unwrap();
+
+        let token = &up.token_requests()[0];
+        assert!(
+            matches!(token.body, HttpBody::Json(_)),
+            "OpenAI takes a JSON body"
+        );
+        assert_eq!(
+            field(token, "grant_type").as_deref(),
+            Some(TOKEN_EXCHANGE_GRANT_TYPE)
+        );
+        assert_eq!(
+            field(token, "subject_token").as_deref(),
+            Some("gcp-id-token")
+        );
+        assert_eq!(
+            field(token, "subject_token_type").as_deref(),
+            Some("urn:ietf:params:oauth:token-type:id_token")
+        );
+        assert_eq!(
+            field(token, "identity_provider_id").as_deref(),
+            Some("idp-123")
+        );
+        assert_eq!(
+            field(token, "service_account_id").as_deref(),
+            Some("sa-456")
+        );
+        let req = &up.upstream_requests()[0];
+        assert_eq!(
+            header(req, "authorization").as_deref(),
+            Some("Bearer tok-1")
+        );
+    }
+
+    #[test]
+    fn token_exchange_defaults_to_a_form_jwt_subject_and_rejects_an_empty_token() {
+        let cfg = OAuthClientConfig {
+            grant: Some(OAuthGrant::TokenExchange),
+            token_url: Some("https://idp.test/token".into()),
+            subject_token: Some("jwt-1".into()),
+            audience: Some("upstream".into()),
+            ..OAuthClientConfig::default()
+        };
+        let req = token_request(&cfg, &OAuthDefaults::default(), None, 0).unwrap();
+        assert!(matches!(req.body, HttpBody::Form(_)));
+        assert_eq!(
+            field(&req, "subject_token_type").as_deref(),
+            Some("urn:ietf:params:oauth:token-type:jwt")
+        );
+        assert_eq!(field(&req, "audience").as_deref(), Some("upstream"));
+
+        let empty = OAuthClientConfig {
+            subject_token: Some("  ".into()),
+            ..cfg
+        };
+        let err = token_request(&empty, &OAuthDefaults::default(), None, 0).unwrap_err();
+        assert!(
+            matches!(&err, ModelError::Unavailable(m) if m.contains("subject token")),
+            "{err:?}"
+        );
+    }
+
+    fn issuer_key() -> Arc<llmleaf_provider::IssuerKey> {
+        Arc::new(llmleaf_provider::IssuerKey {
+            issuer: "https://llmleaf.test".into(),
+            algorithm: "RS256".into(),
+            key_id: "kid-1".into(),
+            private_key: TEST_PRIVATE_KEY.into(),
+            token_lifetime_secs: 1800,
+        })
+    }
+
+    fn decode_identity_token(token: &str) -> (jsonwebtoken::Header, Value) {
+        let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
+        validation.set_audience(&["https://api.anthropic.com"]);
+        validation.set_issuer(&["https://llmleaf.test"]);
+        let data = jsonwebtoken::decode::<Value>(
+            token,
+            &jsonwebtoken::DecodingKey::from_rsa_pem(TEST_PUBLIC_KEY.as_bytes()).unwrap(),
+            &validation,
+        )
+        .expect("identity token verifies against the issuer's public key");
+        (data.header, data.claims)
+    }
+
+    #[tokio::test]
+    async fn self_issued_identity_mints_one_upstream_token_per_consumer_key() {
+        let up = Upstream::new(
+            "https://api.anthropic.com/v1/oauth/token",
+            json!({"data": []}),
+        );
+        let provider = wrapped("anthropic", &up.transports());
+        let cfg = Arc::new(OAuthClientConfig {
+            grant: Some(OAuthGrant::JwtBearer),
+            extra_params: vec![
+                ("federation_rule_id".into(), "fdrl_default".into()),
+                ("organization_id".into(), "org".into()),
+            ],
+            self_issued: Some(SelfIssued {
+                issuer: issuer_key(),
+                provider: "claude".into(),
+                audience: Some("https://api.anthropic.com".into()),
+                key_params: vec![llmleaf_provider::OAuthKeyParams {
+                    keys: vec!["team-a-*".into()],
+                    extra_params: vec![("federation_rule_id".into(), "fdrl_team_a".into())],
+                }],
+            }),
+            refresh_skew_secs: 300,
+            ..OAuthClientConfig::default()
+        });
+        let cx = |key: &str| ProviderCx {
+            oauth: Some(cfg.clone()),
+            principal: Some(key.into()),
+            ..ProviderCx::default()
+        };
+
+        provider.models(&cx("team-a-alice")).await.unwrap();
+        provider.models(&cx("team-a-alice")).await.unwrap();
+        provider.models(&cx("bob")).await.unwrap();
+
+        let tokens = up.token_requests();
+        assert_eq!(
+            tokens.len(),
+            2,
+            "one exchange per key; the second alice call is cached"
+        );
+        let (jwt_header, alice) = decode_identity_token(&field(&tokens[0], "assertion").unwrap());
+        assert_eq!(jwt_header.kid.as_deref(), Some("kid-1"));
+        assert_eq!(alice["sub"], "llmleaf:key:team-a-alice");
+        assert_eq!(alice["llmleaf_key"], "team-a-alice");
+        assert_eq!(alice["llmleaf_provider"], "claude");
+        assert_eq!(
+            alice["exp"].as_u64().unwrap() - alice["iat"].as_u64().unwrap(),
+            1800
+        );
+        assert_eq!(
+            field(&tokens[0], "federation_rule_id").as_deref(),
+            Some("fdrl_team_a")
+        );
+        assert_eq!(field(&tokens[0], "organization_id").as_deref(), Some("org"));
+
+        let (_, bob) = decode_identity_token(&field(&tokens[1], "assertion").unwrap());
+        assert_eq!(bob["sub"], "llmleaf:key:bob");
+        assert_ne!(alice["jti"], bob["jti"]);
+        assert_eq!(
+            field(&tokens[1], "federation_rule_id").as_deref(),
+            Some("fdrl_default")
+        );
+
+        let calls = up.upstream_requests();
+        let bearer = |i: usize| header(&calls[i], "authorization");
+        assert_eq!(bearer(0).as_deref(), Some("Bearer tok-1"));
+        assert_eq!(bearer(1).as_deref(), Some("Bearer tok-1"));
+        assert_eq!(
+            bearer(2).as_deref(),
+            Some("Bearer tok-2"),
+            "bob gets his own token"
+        );
+    }
+
+    #[test]
+    fn a_self_issued_call_without_a_key_names_the_provider_instance() {
+        let cfg = OAuthClientConfig {
+            grant: Some(OAuthGrant::TokenExchange),
+            token_url: Some("https://auth.openai.com/oauth/token".into()),
+            self_issued: Some(SelfIssued {
+                issuer: issuer_key(),
+                provider: "openai-wif".into(),
+                audience: Some("https://api.anthropic.com".into()),
+                key_params: Vec::new(),
+            }),
+            ..OAuthClientConfig::default()
+        };
+        let req = token_request(&cfg, &OAuthDefaults::default(), None, unix_now()).unwrap();
+        let (_, claims) = decode_identity_token(&field(&req, "subject_token").unwrap());
+        assert_eq!(claims["sub"], "llmleaf:provider:openai-wif");
+        assert!(claims.get("llmleaf_key").is_none());
     }
 }

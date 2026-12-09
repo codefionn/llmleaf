@@ -50,6 +50,10 @@ pub struct Config {
     /// start when this is set, rather than silently ignoring it.
     #[serde(default)]
     pub oauth: Option<OAuthConfig>,
+    /// Optional: llmleaf as its own identity provider for upstream workload identity federation
+    /// (`[providers.oauth] self_issued = true`). Like `[oauth]`, needs the `oauth` build feature.
+    #[serde(default)]
+    pub issuer: Option<IssuerConfig>,
 }
 
 impl Config {
@@ -65,11 +69,22 @@ impl Config {
     /// and carries the fields that grant needs, so a half-configured OAuth client fails at load
     /// instead of on the first request.
     fn validate_providers(&self) -> Result<(), ConfigError> {
+        if let Some(issuer) = &self.issuer {
+            issuer
+                .validate()
+                .map_err(|e| ConfigError::Invalid(format!("[issuer]: {e}")))?;
+        }
         for p in &self.providers {
             if let Some(oauth) = &p.oauth {
                 oauth.validate().map_err(|e| {
                     ConfigError::Invalid(format!("[providers.oauth] of '{}': {e}", p.name))
                 })?;
+                if oauth.self_issued && self.issuer.is_none() {
+                    return Err(ConfigError::Invalid(format!(
+                        "[providers.oauth] of '{}': self_issued needs an [issuer] section",
+                        p.name
+                    )));
+                }
             }
         }
         Ok(())
@@ -270,6 +285,26 @@ pub struct ProviderOAuthConfig {
     /// `jwt_bearer`: the assertion's `kid` header.
     #[serde(default)]
     pub key_id: Option<String>,
+    /// Workload identity federation: an external identity token, sent as the `jwt_bearer` assertion
+    /// or the `token_exchange` subject token. `env:VAR` indirection applies.
+    #[serde(default)]
+    pub subject_token: Option<Secret>,
+    /// Workload identity federation: a file holding the external identity token (a projected
+    /// Kubernetes service-account token, a CI OIDC token), re-read on every token request.
+    #[serde(default)]
+    pub subject_token_file: Option<String>,
+    /// `token_exchange`: the subject token type, `"jwt"` (default), `"id_token"`, or a full RFC 8693
+    /// URN.
+    #[serde(default)]
+    pub subject_token_type: Option<String>,
+    /// Extra token-request fields sent as given, e.g. `federation_rule_id` and `organization_id`.
+    /// `env:VAR` indirection applies to the values.
+    #[serde(default)]
+    pub extra_params: std::collections::BTreeMap<String, Secret>,
+    /// Token-request body encoding: `"form"` or `"json"`. Omitted ⇒ the provider kind's default,
+    /// else `"form"`.
+    #[serde(default)]
+    pub request_format: Option<OAuthRequestFormatKind>,
     /// Path to a JSON credentials file (`service_account` or `authorized_user` key file format), read
     /// on each token request so a rotated file takes effect at the next refresh.
     #[serde(default)]
@@ -290,6 +325,120 @@ pub struct ProviderOAuthConfig {
     /// Refresh this many seconds before the access token expires (default 300).
     #[serde(default = "default_oauth_refresh_skew_secs")]
     pub refresh_skew_secs: u64,
+    /// Mint the subject token from llmleaf's own `[issuer]`: llmleaf is the identity provider the
+    /// upstream federates with. Each consumer key gets its own identity token (`sub =
+    /// "llmleaf:key:<key id>"`) and its own upstream access token.
+    #[serde(default)]
+    pub self_issued: bool,
+    /// `self_issued`: the identity token's `aud` claim. Omitted ⇒ no `aud`.
+    #[serde(default)]
+    pub self_issued_audience: Option<String>,
+    /// `self_issued`: token-request fields per consumer key (a federation rule or service account per
+    /// team). The first entry whose `keys` match wins and layers over `extra_params`.
+    #[serde(default)]
+    pub key_params: Vec<OAuthKeyParamsConfig>,
+}
+
+/// `[[providers.oauth.key_params]]`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OAuthKeyParamsConfig {
+    /// Consumer key display ids; a trailing `*` matches by prefix (`"team-a-*"`).
+    pub keys: Vec<String>,
+    /// Token-request fields for those keys. `env:VAR` indirection applies.
+    pub extra_params: std::collections::BTreeMap<String, Secret>,
+}
+
+/// `[issuer]`: llmleaf as its own identity provider. llmleaf signs short-lived identity tokens for
+/// `[providers.oauth] self_issued = true` instances and trades them upstream (workload identity
+/// federation), so no upstream API key is stored anywhere. The upstream learns the public key either
+/// from an uploaded JWKS (`llmleaf issuer-jwks` prints it) or, with `serve_discovery`, from the
+/// OIDC discovery document and JWKS llmleaf serves under the issuer URL.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IssuerConfig {
+    /// The `iss` claim, registered as the issuer URL upstream. With `serve_discovery` it must be the
+    /// public HTTPS URL this node is reached at (path allowed).
+    pub issuer: String,
+    /// PEM private key, RSA (RS256) or P-256 (ES256). `env:VAR` indirection applies.
+    #[serde(default)]
+    pub signing_key: Option<Secret>,
+    /// Path to the PEM private key, read at startup.
+    #[serde(default)]
+    pub signing_key_file: Option<String>,
+    /// The `kid` header. Omitted ⇒ the key's RFC 7638 SHA-256 thumbprint.
+    #[serde(default)]
+    pub key_id: Option<String>,
+    /// Lifetime of each identity token in seconds (default 1800). Some upstreams cap the access
+    /// token they mint at a multiple of the identity token's remaining lifetime; 1800 leaves room
+    /// for a one-hour upstream token there.
+    #[serde(default = "default_issuer_token_lifetime_secs")]
+    pub token_lifetime_secs: u64,
+    /// Serve `<issuer path>/.well-known/openid-configuration` and `/.well-known/jwks.json`
+    /// (unauthenticated, public keys only), so the upstream fetches and refreshes the keys itself.
+    #[serde(default)]
+    pub serve_discovery: bool,
+    /// Further public JWKs to publish beside the signing key (a key being rotated in or out).
+    #[serde(default)]
+    pub extra_jwks: Vec<serde_json::Value>,
+}
+
+fn default_issuer_token_lifetime_secs() -> u64 {
+    1800
+}
+
+impl IssuerConfig {
+    /// Structural checks that need no crypto; the key itself is parsed by `crate::issuer`.
+    pub fn validate(&self) -> Result<(), String> {
+        let scheme_ok = self.issuer.starts_with("https://")
+            || (!self.serve_discovery && self.issuer.starts_with("http://"));
+        if !scheme_ok {
+            return Err(format!(
+                "issuer '{}' must be an https URL{}",
+                self.issuer,
+                if self.serve_discovery {
+                    " when serve_discovery is on"
+                } else {
+                    " (or http)"
+                }
+            ));
+        }
+        if self.issuer.contains(['?', '#']) {
+            return Err("issuer may not carry a query or fragment".into());
+        }
+        match (&self.signing_key, &self.signing_key_file) {
+            (Some(_), Some(_)) => {
+                return Err("set signing_key or signing_key_file, not both".into());
+            }
+            (None, None) => return Err("set signing_key or signing_key_file".into()),
+            _ => {}
+        }
+        if !(60..=86_400).contains(&self.token_lifetime_secs) {
+            return Err("token_lifetime_secs must be between 60 and 86400".into());
+        }
+        if let Some(i) = self.extra_jwks.iter().position(|k| {
+            !k.get("kty").is_some_and(serde_json::Value::is_string) || k.get("d").is_some()
+        }) {
+            return Err(format!(
+                "extra_jwks[{i}] must be a public JWK object (a `kty` and no private `d`)"
+            ));
+        }
+        Ok(())
+    }
+
+    /// The PEM signing key, from `signing_key` or `signing_key_file`.
+    pub fn signing_key_pem(&self) -> Result<String, String> {
+        let pem = match (&self.signing_key, &self.signing_key_file) {
+            (Some(secret), _) => secret
+                .resolve()
+                .ok_or("signing_key is empty (is its environment variable set?)")?,
+            (None, Some(path)) => std::fs::read_to_string(path)
+                .map_err(|e| format!("reading signing_key_file '{path}': {e}"))?,
+            (None, None) => return Err("set signing_key or signing_key_file".into()),
+        };
+        // A PEM pasted into an env var often arrives with literal `\n` escapes.
+        Ok(pem.trim().replace("\\n", "\n"))
+    }
 }
 
 /// `[providers.oauth].grant`.
@@ -299,7 +448,30 @@ pub enum OAuthGrantKind {
     ClientCredentials,
     RefreshToken,
     JwtBearer,
+    TokenExchange,
 }
+
+/// `[providers.oauth].request_format`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OAuthRequestFormatKind {
+    Form,
+    Json,
+}
+
+/// Token-request fields llmleaf sets itself; `extra_params` may not override them.
+const RESERVED_OAUTH_PARAMS: &[&str] = &[
+    "grant_type",
+    "assertion",
+    "subject_token",
+    "subject_token_type",
+    "client_id",
+    "client_secret",
+    "refresh_token",
+    "scope",
+    "audience",
+    "resource",
+];
 
 /// `[providers.oauth].client_auth`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -318,6 +490,70 @@ impl ProviderOAuthConfig {
                 return Err(format!("token_url '{url}' must be an http(s) URL"));
             }
         }
+        if let Some(key) = self
+            .extra_params
+            .keys()
+            .find(|k| RESERVED_OAUTH_PARAMS.contains(&k.as_str()))
+        {
+            return Err(format!(
+                "extra_params may not set `{key}`; use the dedicated field"
+            ));
+        }
+        for (i, entry) in self.key_params.iter().enumerate() {
+            if entry.keys.is_empty() {
+                return Err(format!("key_params[{i}].keys is empty"));
+            }
+            if let Some(key) = entry
+                .extra_params
+                .keys()
+                .find(|k| RESERVED_OAUTH_PARAMS.contains(&k.as_str()))
+            {
+                return Err(format!(
+                    "key_params[{i}].extra_params may not set `{key}`; use the dedicated field"
+                ));
+            }
+        }
+        if !self.self_issued {
+            if self.self_issued_audience.is_some() {
+                return Err("self_issued_audience needs self_issued = true".into());
+            }
+            if !self.key_params.is_empty() {
+                return Err(
+                    "key_params needs self_issued = true (tokens are minted per key)".into(),
+                );
+            }
+        } else {
+            let clashing = [
+                ("subject_token", self.subject_token.is_some()),
+                ("subject_token_file", self.subject_token_file.is_some()),
+                ("private_key", self.private_key.is_some()),
+                ("issuer", self.issuer.is_some()),
+                ("credentials_file", self.credentials_file.is_some()),
+            ];
+            if let Some((field, _)) = clashing.iter().find(|(_, set)| *set) {
+                return Err(format!(
+                    "self_issued mints the subject token from [issuer]; remove `{field}`"
+                ));
+            }
+        }
+        let has_subject =
+            self.self_issued || self.subject_token.is_some() || self.subject_token_file.is_some();
+        if self.subject_token.is_some() && self.subject_token_file.is_some() {
+            return Err("set `subject_token` or `subject_token_file`, not both".into());
+        }
+        if has_subject
+            && !matches!(
+                self.grant,
+                Some(OAuthGrantKind::JwtBearer | OAuthGrantKind::TokenExchange)
+            )
+        {
+            return Err(
+                "a subject token is used only by the jwt_bearer and token_exchange grants".into(),
+            );
+        }
+        if self.subject_token_type.is_some() && self.grant != Some(OAuthGrantKind::TokenExchange) {
+            return Err("subject_token_type applies only to the token_exchange grant".into());
+        }
         if self.credentials_file.is_some() {
             // The file carries the grant's credentials; a second source would leave it ambiguous
             // which one is used.
@@ -327,6 +563,8 @@ impl ProviderOAuthConfig {
                 ("issuer", self.issuer.is_some()),
                 ("private_key", self.private_key.is_some()),
                 ("key_id", self.key_id.is_some()),
+                ("subject_token", self.subject_token.is_some()),
+                ("subject_token_file", self.subject_token_file.is_some()),
             ];
             if let Some((field, _)) = clashing.iter().find(|(_, set)| *set) {
                 return Err(format!(
@@ -345,10 +583,24 @@ impl ProviderOAuthConfig {
         let missing = |field: &str| Err(format!("grant needs `{field}`"));
         match self.grant {
             None => Err(
-                "set `grant` (client_credentials, refresh_token, or jwt_bearer) or \
-                         `credentials_file`"
+                "set `grant` (client_credentials, refresh_token, jwt_bearer, or \
+                 token_exchange) or `credentials_file`"
                     .into(),
             ),
+            Some(OAuthGrantKind::TokenExchange) => {
+                if !has_subject {
+                    return missing("subject_token, subject_token_file, or self_issued");
+                }
+                Ok(())
+            }
+            Some(OAuthGrantKind::JwtBearer) if has_subject => {
+                if self.private_key.is_some() {
+                    return Err("jwt_bearer takes a subject token or a private_key to sign \
+                                one, not both"
+                        .into());
+                }
+                Ok(())
+            }
             Some(OAuthGrantKind::ClientCredentials) => {
                 if self.client_id.is_none() {
                     return missing("client_id");
@@ -366,7 +618,7 @@ impl ProviderOAuthConfig {
             }
             Some(OAuthGrantKind::JwtBearer) => {
                 if self.issuer.is_none() {
-                    return missing("issuer");
+                    return missing("issuer (or subject_token / subject_token_file)");
                 }
                 if self.private_key.is_none() {
                     return missing("private_key");
@@ -378,14 +630,45 @@ impl ProviderOAuthConfig {
 
     /// Read every `env:` reference and hand back the provider-facing settings. An unset variable
     /// leaves its field empty; the token request then fails with a message naming the field.
-    pub fn resolve(&self) -> llmleaf_provider::OAuthClientConfig {
+    ///
+    /// `provider` is the instance's config name and `issuer` llmleaf's resolved `[issuer]`, both used
+    /// only by `self_issued`. Without an issuer a `self_issued` block resolves with no subject token
+    /// source, so its token requests fail; config load and topology install reject that case first.
+    pub fn resolve(
+        &self,
+        provider: &str,
+        issuer: Option<&std::sync::Arc<llmleaf_provider::IssuerKey>>,
+    ) -> llmleaf_provider::OAuthClientConfig {
         use llmleaf_provider::{OAuthClientAuth, OAuthGrant};
         let secret = |s: &Option<Secret>| s.as_ref().and_then(Secret::resolve);
+        let params = |m: &std::collections::BTreeMap<String, Secret>| {
+            m.iter()
+                .filter_map(|(k, v)| v.resolve().map(|v| (k.clone(), v)))
+                .collect::<Vec<_>>()
+        };
+        let self_issued =
+            issuer
+                .filter(|_| self.self_issued)
+                .map(|issuer| llmleaf_provider::SelfIssued {
+                    issuer: issuer.clone(),
+                    provider: provider.to_string(),
+                    audience: self.self_issued_audience.clone(),
+                    key_params: self
+                        .key_params
+                        .iter()
+                        .map(|e| llmleaf_provider::OAuthKeyParams {
+                            keys: e.keys.clone(),
+                            extra_params: params(&e.extra_params),
+                        })
+                        .collect(),
+                });
         llmleaf_provider::OAuthClientConfig {
+            self_issued,
             grant: self.grant.map(|g| match g {
                 OAuthGrantKind::ClientCredentials => OAuthGrant::ClientCredentials,
                 OAuthGrantKind::RefreshToken => OAuthGrant::RefreshToken,
                 OAuthGrantKind::JwtBearer => OAuthGrant::JwtBearer,
+                OAuthGrantKind::TokenExchange => OAuthGrant::TokenExchange,
             }),
             token_url: self.token_url.clone(),
             client_id: secret(&self.client_id),
@@ -395,6 +678,14 @@ impl ProviderOAuthConfig {
             subject: self.subject.clone(),
             private_key: secret(&self.private_key),
             key_id: self.key_id.clone(),
+            subject_token: secret(&self.subject_token),
+            subject_token_file: self.subject_token_file.clone(),
+            subject_token_type: self.subject_token_type.clone(),
+            extra_params: params(&self.extra_params),
+            request_format: self.request_format.map(|f| match f {
+                OAuthRequestFormatKind::Form => llmleaf_provider::OAuthRequestFormat::Form,
+                OAuthRequestFormatKind::Json => llmleaf_provider::OAuthRequestFormat::Json,
+            }),
             credentials_file: self.credentials_file.clone(),
             scope: self.scope.clone(),
             audience: self.audience.clone(),
@@ -1189,7 +1480,7 @@ mod tests {
         let oauth = cfg.providers[0].oauth.as_ref().expect("oauth block");
         assert_eq!(oauth.grant, Some(OAuthGrantKind::ClientCredentials));
         assert_eq!(oauth.refresh_skew_secs, 300);
-        let resolved = oauth.resolve();
+        let resolved = oauth.resolve("p", None);
         assert_eq!(resolved.client_secret.as_deref(), Some("from-env"));
         assert_eq!(
             resolved.client_auth,
@@ -1233,6 +1524,112 @@ mod tests {
             .expect("a credentials file alone is enough");
         load("grant = \"jwt_bearer\"\nissuer = \"svc\"\nprivate_key = \"env:SA_KEY\"")
             .expect("jwt_bearer");
+    }
+
+    #[test]
+    fn self_issued_blocks_and_the_issuer_section_are_validated() {
+        let with_issuer = |issuer: &str, oauth: &str| {
+            Config::from_toml_str(&format!(
+                "{issuer}\n[[providers]]\nname = \"p\"\nkind = \"anthropic\"\n\
+                 [providers.oauth]\n{oauth}"
+            ))
+        };
+        let issuer = "[issuer]\nissuer = \"https://llmleaf.test\"\nsigning_key_file = \"/k.pem\"";
+        let cfg = with_issuer(
+            issuer,
+            "grant = \"jwt_bearer\"\nself_issued = true\nself_issued_audience = \"aud\"\n\
+             [[providers.oauth.key_params]]\nkeys = [\"team-a-*\"]\n\
+             extra_params = { federation_rule_id = \"fdrl_a\" }",
+        )
+        .expect("self_issued block parses");
+        let oauth = cfg.providers[0].oauth.as_ref().unwrap();
+        assert!(oauth.self_issued);
+        assert_eq!(cfg.issuer.as_ref().unwrap().token_lifetime_secs, 1800);
+        assert!(
+            oauth.resolve("p", None).self_issued.is_none(),
+            "no issuer key, no self-issued subject"
+        );
+
+        let err = |issuer: &str, oauth: &str| with_issuer(issuer, oauth).unwrap_err().to_string();
+        assert!(err("", "grant = \"jwt_bearer\"\nself_issued = true").contains("[issuer] section"));
+        assert!(err(
+            issuer,
+            "grant = \"jwt_bearer\"\nself_issued = true\nsubject_token = \"t\""
+        )
+        .contains("remove `subject_token`"));
+        assert!(err(issuer, "grant = \"client_credentials\"\nclient_id = \"a\"\nclient_secret = \"b\"\nself_issued = true")
+            .contains("only by the jwt_bearer and token_exchange"));
+        assert!(err(
+            issuer,
+            "grant = \"token_exchange\"\nsubject_token = \"t\"\nself_issued_audience = \"a\""
+        )
+        .contains("needs self_issued"));
+        assert!(err(
+            "[issuer]\nissuer = \"https://i\"\nsigning_key = \"k\"\nsigning_key_file = \"/k\"",
+            "grant = \"token_exchange\"\nself_issued = true"
+        )
+        .contains("not both"));
+        assert!(err(
+            "[issuer]\nissuer = \"http://i\"\nsigning_key = \"k\"\nserve_discovery = true",
+            "grant = \"token_exchange\"\nself_issued = true"
+        )
+        .contains("https"));
+    }
+
+    #[test]
+    fn workload_identity_federation_blocks_parse_and_validate() {
+        let load = |kind: &str, block: &str| {
+            Config::from_toml_str(&format!(
+                "[[providers]]\nname = \"p\"\nkind = \"{kind}\"\n[providers.oauth]\n{block}"
+            ))
+        };
+        let cfg = load(
+            "anthropic",
+            r#"grant = "jwt_bearer"
+            subject_token_file = "/var/run/secrets/anthropic/token"
+            extra_params = { federation_rule_id = "fdrl_1", organization_id = "org" }"#,
+        )
+        .expect("anthropic federation parses");
+        let resolved = cfg.providers[0].oauth.as_ref().unwrap().resolve("p", None);
+        assert_eq!(
+            resolved.extra_params,
+            vec![
+                ("federation_rule_id".to_string(), "fdrl_1".to_string()),
+                ("organization_id".to_string(), "org".to_string()),
+            ]
+        );
+        load(
+            "openai",
+            r#"grant = "token_exchange"
+            subject_token = "env:GCP_ID_TOKEN"
+            subject_token_type = "id_token"
+            request_format = "json"
+            extra_params = { identity_provider_id = "idp", service_account_id = "sa" }"#,
+        )
+        .expect("openai token exchange parses");
+
+        let err = |block: &str| load("openai", block).expect_err(block).to_string();
+        assert!(err("grant = \"token_exchange\"").contains("subject_token"));
+        assert!(err(
+            "grant = \"token_exchange\"\nsubject_token = \"a\"\nsubject_token_file = \"/t\""
+        )
+        .contains("not both"));
+        assert!(err("grant = \"client_credentials\"\nclient_id = \"a\"\nclient_secret = \"b\"\nsubject_token = \"t\"")
+            .contains("only by the jwt_bearer and token_exchange"));
+        assert!(
+            err("grant = \"jwt_bearer\"\nsubject_token = \"t\"\nprivate_key = \"k\"")
+                .contains("not both")
+        );
+        assert!(err("grant = \"token_exchange\"\nsubject_token = \"t\"\nextra_params = { grant_type = \"x\" }")
+            .contains("extra_params may not set `grant_type`"));
+        assert!(
+            err("grant = \"jwt_bearer\"\nsubject_token = \"t\"\nsubject_token_type = \"jwt\"")
+                .contains("only to the token_exchange")
+        );
+        assert!(err(
+            "credentials_file = \"/k.json\"\ngrant = \"jwt_bearer\"\nsubject_token = \"t\""
+        )
+        .contains("remove `subject_token`"));
     }
 
     #[test]

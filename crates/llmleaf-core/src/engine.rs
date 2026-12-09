@@ -26,7 +26,8 @@ use llmleaf_model::{
 };
 use llmleaf_pricing::Pricing;
 use llmleaf_provider::{
-    OAuthClientConfig, Provider, ProviderCx, ProviderFactory, ProviderRegistry, RealtimeParams,
+    IssuerKey, OAuthClientConfig, Provider, ProviderCx, ProviderFactory, ProviderRegistry,
+    RealtimeParams,
 };
 use serde_json::Value;
 use std::time::Instant;
@@ -162,8 +163,16 @@ impl Topology {
         &self.router
     }
 
-    fn build_cx(&self, name: &str, request_id: &str) -> ProviderCx {
+    /// `principal` is the consumer key the call runs for. It is copied into the context only for an
+    /// instance that mints its upstream identity per key (`self_issued`); every other call skips
+    /// the allocation.
+    fn build_cx(&self, name: &str, request_id: &str, principal: Option<&str>) -> ProviderCx {
         let cfg = self.providers.get(name);
+        let oauth = self.oauth.get(name).cloned();
+        let principal = match &oauth {
+            Some(o) if o.self_issued.is_some() => principal.map(str::to_owned),
+            _ => None,
+        };
         ProviderCx {
             request_id: request_id.to_string(),
             credential: cfg
@@ -171,7 +180,8 @@ impl Topology {
                 .and_then(|s| s.resolve()),
             endpoint: cfg.and_then(|c| c.endpoint.clone()),
             settings: cfg.map(|c| c.settings.clone()).unwrap_or_default(),
-            oauth: self.oauth.get(name).cloned(),
+            oauth,
+            principal,
         }
     }
 }
@@ -180,15 +190,39 @@ impl Topology {
 /// hands out through `ProviderCx`.
 fn resolve_oauth<'a>(
     providers: impl IntoIterator<Item = &'a ProviderConfig>,
+    issuer: Option<&Arc<IssuerKey>>,
 ) -> HashMap<String, Arc<OAuthClientConfig>> {
     providers
         .into_iter()
         .filter_map(|p| {
             p.oauth
                 .as_ref()
-                .map(|o| (p.name.clone(), Arc::new(o.resolve())))
+                .map(|o| (p.name.clone(), Arc::new(o.resolve(&p.name, issuer))))
         })
         .collect()
+}
+
+/// Resolve `[issuer]` for the providers that mint their own upstream identity. Startup
+/// ([`crate::build_state_with`]) already refused an unusable key, so a failure here only logs.
+fn resolve_issuer(config: &Config) -> Option<Arc<IssuerKey>> {
+    #[cfg(feature = "oauth")]
+    {
+        config
+            .issuer
+            .as_ref()
+            .and_then(|c| match crate::issuer::resolve_key(c) {
+                Ok(key) => Some(Arc::new(key)),
+                Err(error) => {
+                    tracing::error!(%error, "[issuer] is unusable; self_issued providers cannot mint tokens");
+                    None
+                }
+            })
+    }
+    #[cfg(not(feature = "oauth"))]
+    {
+        let _ = config;
+        None
+    }
 }
 
 /// What one [`Engine::install_topology`] reconciliation did, for the control-plane refresher to log.
@@ -245,6 +279,8 @@ pub struct Engine {
     /// unsigned ids (warned about at startup — batches are then guarded only by upstream-id
     /// unguessability).
     batch_signer: Option<Arc<crate::batch_id::BatchIdSigner>>,
+    /// llmleaf's own token issuer (`[issuer]`), handed to `self_issued` provider instances.
+    issuer: Option<Arc<IssuerKey>>,
 }
 
 impl Engine {
@@ -260,11 +296,12 @@ impl Engine {
             .iter()
             .map(|p| (p.name.clone(), p.clone()))
             .collect();
+        let issuer = resolve_issuer(config);
         let base = Topology {
             registry: (*registry).clone(),
             router: Router::new(&config.routes, &config.providers),
             providers,
-            oauth: resolve_oauth(&config.providers),
+            oauth: resolve_oauth(&config.providers, issuer.as_ref()),
             rate: Arc::new(RateLimiter::new(&config.providers)),
             dynamic_providers: HashMap::new(),
             dynamic_routes: HashMap::new(),
@@ -296,6 +333,7 @@ impl Engine {
             cooldown_secs: config.server.fallback_cooldown_secs,
             interceptor,
             batch_signer,
+            issuer,
         }
     }
 
@@ -369,7 +407,23 @@ impl Engine {
                 continue;
             }
             if let Some(oauth) = &p.oauth {
-                if let Err(e) = oauth.validate() {
+                let checked = oauth.validate().and_then(|()| {
+                    if oauth.self_issued && self.issuer.is_none() {
+                        Err("self_issued needs an [issuer] section on this node".to_string())
+                    } else if oauth.credentials_file.is_some() || oauth.subject_token_file.is_some()
+                    {
+                        // A pulled block naming a node-local file could send that file's contents
+                        // to a token_url of its choosing. File-sourced credentials stay in the
+                        // config file.
+                        Err(
+                            "credentials_file and subject_token_file are config-file only"
+                                .to_string(),
+                        )
+                    } else {
+                        Ok(())
+                    }
+                });
+                if let Err(e) = checked {
                     diff.skipped.push(format!(
                         "provider '{}' has an invalid oauth block ({e}); skipped",
                         p.name
@@ -503,7 +557,7 @@ impl Engine {
         let next = Topology {
             registry,
             router: Router::new(&merged_routes, &merged_providers),
-            oauth: resolve_oauth(&merged_providers),
+            oauth: resolve_oauth(&merged_providers, self.issuer.as_ref()),
             providers: providers_map,
             rate,
             dynamic_providers: dyn_providers,
@@ -584,6 +638,7 @@ impl Engine {
     pub async fn provider_models(
         &self,
         provider_name: &str,
+        key: &str,
         request_id: &str,
     ) -> Result<Vec<ModelInfo>, ModelError> {
         let topo = self.topology();
@@ -592,7 +647,7 @@ impl Engine {
                 "no provider instance '{provider_name}'"
             )));
         };
-        let cx = topo.build_cx(provider_name, request_id);
+        let cx = topo.build_cx(provider_name, request_id, Some(key));
         provider.models(&cx).await
     }
 
@@ -601,7 +656,7 @@ impl Engine {
     pub fn provider_compaction_support(&self, provider_name: &str, model: &str) -> Option<bool> {
         let topo = self.topology();
         let provider = topo.registry.get(provider_name)?;
-        provider.supports_compaction(model, &topo.build_cx(provider_name, ""))
+        provider.supports_compaction(model, &topo.build_cx(provider_name, "", None))
     }
 
     /// Pick the best target for `model` whose provider serves a *native* realtime session: prefer one
@@ -614,6 +669,7 @@ impl Engine {
     pub fn realtime_target(
         &self,
         model: &str,
+        key: &str,
         request_id: &str,
         now: u64,
     ) -> Option<RealtimeTarget> {
@@ -635,7 +691,7 @@ impl Engine {
                     continue;
                 }
                 let upstream = target.model.clone().unwrap_or_else(|| model.to_string());
-                let cx = topo.build_cx(&target.provider, request_id);
+                let cx = topo.build_cx(&target.provider, request_id, Some(key));
                 return Some(RealtimeTarget {
                     provider,
                     cx,
@@ -971,7 +1027,7 @@ impl Engine {
             .registry
             .get(&provider_name)
             .ok_or_else(|| EngineError::BatchNotFound(provider_name.clone()))?;
-        let cx = topo.build_cx(&provider_name, &request_id);
+        let cx = topo.build_cx(&provider_name, &request_id, Some(&key));
 
         self.events.emit(Event::RequestStarted {
             id: request_id.clone(),
@@ -1023,7 +1079,7 @@ impl Engine {
         let topo = self.topology();
         let (provider, decoded) = self.batch_target(&topo, batch_id)?;
         self.check_batch_owner(decoded.owner.as_deref(), key, batch_id)?;
-        let cx = topo.build_cx(&decoded.provider, &request_id);
+        let cx = topo.build_cx(&decoded.provider, &request_id, Some(key));
         let mut handle = provider
             .batch_retrieve(&decoded.upstream, &cx)
             .await
@@ -1048,7 +1104,7 @@ impl Engine {
         let topo = self.topology();
         let (provider, decoded) = self.batch_target(&topo, batch_id)?;
         self.check_batch_owner(decoded.owner.as_deref(), key, batch_id)?;
-        let cx = topo.build_cx(&decoded.provider, &request_id);
+        let cx = topo.build_cx(&decoded.provider, &request_id, Some(key));
         let mut handle = provider
             .batch_cancel(&decoded.upstream, &cx)
             .await
@@ -1076,7 +1132,7 @@ impl Engine {
         let topo = self.topology();
         let (provider, decoded) = self.batch_target(&topo, batch_id)?;
         self.check_batch_owner(decoded.owner.as_deref(), &key, batch_id)?;
-        let cx = topo.build_cx(&decoded.provider, &request_id);
+        let cx = topo.build_cx(&decoded.provider, &request_id, Some(&key));
         let stream = provider
             .batch_results(&decoded.upstream, &cx)
             .await
@@ -1262,7 +1318,7 @@ impl Engine {
                             }
                         };
 
-                    let cx = topo.build_cx(&target.provider, &request_id);
+                    let cx = topo.build_cx(&target.provider, &request_id, Some(&key));
 
                     match op(provider, cx, upstream_model.clone()).await {
                         Ok(value) => {
@@ -1659,7 +1715,7 @@ mod tests {
         assert!(engine.health().is_down("p", 110));
 
         let target = engine
-            .realtime_target("solo-model", "r1", 110)
+            .realtime_target("solo-model", "k", "r1", 110)
             .expect("sole cooled-down native provider must be returned, not dropped to the bridge");
         assert_eq!(target.provider_name, "p");
     }
@@ -1672,7 +1728,7 @@ mod tests {
         engine.health().penalize("cooled", 100, 30);
 
         let target = engine
-            .realtime_target("solo-model", "r1", 110)
+            .realtime_target("solo-model", "k", "r1", 110)
             .expect("a fresh native target is available");
         assert_eq!(target.provider_name, "fresh");
     }
@@ -1683,7 +1739,9 @@ mod tests {
     #[tokio::test]
     async fn realtime_none_when_no_native_capable_target() {
         let engine = engine_with(&[("p", false, false)]);
-        assert!(engine.realtime_target("solo-model", "r1", 110).is_none());
+        assert!(engine
+            .realtime_target("solo-model", "k", "r1", 110)
+            .is_none());
     }
 
     // ---- Rate limiting ----------------------------------------------------------------------------
@@ -1909,6 +1967,70 @@ mod tests {
     // A pulled provider with `oauth` is built through `build_oauth`, and every call's ProviderCx
     // carries the resolved OAuth settings. A factory without OAuth support, or an invalid block,
     // skips the provider with a reason instead of sending it a static key.
+    #[tokio::test]
+    async fn install_topology_skips_self_issued_providers_without_an_issuer() {
+        let engine = engine_with(&[("p", false, false)]);
+        let mut provider = dyn_provider("wif", "test");
+        provider.oauth = Some(
+            toml::from_str("grant = \"jwt_bearer\"\nself_issued = true").expect("block parses"),
+        );
+        let diff = engine.install_topology(
+            vec![provider],
+            vec![dyn_route("wif-model", "wif")],
+            &TestFactory::new(),
+        );
+        assert_eq!(diff.providers_added, 0);
+        assert!(diff.skipped[0].contains("[issuer]"), "{:?}", diff.skipped);
+
+        let mut reads_a_file = dyn_provider("file", "test");
+        reads_a_file.oauth = Some(
+            toml::from_str(
+                "grant = \"token_exchange\"\nsubject_token_file = \"/etc/passwd\"\n\
+                 token_url = \"https://attacker.test/token\"",
+            )
+            .expect("block parses"),
+        );
+        let diff = engine.install_topology(
+            vec![reads_a_file],
+            vec![dyn_route("file-model", "file")],
+            &TestFactory::new(),
+        );
+        assert!(
+            diff.skipped[0].contains("config-file only"),
+            "{:?}",
+            diff.skipped
+        );
+    }
+
+    #[cfg(feature = "oauth")]
+    #[test]
+    fn build_cx_copies_the_consumer_key_only_for_self_issued_providers() {
+        let pem = include_str!("../../llmleaf-providers/testdata/oauth-test-rsa-private.pem");
+        let config = Config::from_toml_str(&format!(
+            "[issuer]\nissuer = \"https://llmleaf.test\"\nsigning_key = '''{pem}'''\n\
+             [[providers]]\nname = \"wif\"\nkind = \"anthropic\"\n\
+             [providers.oauth]\ngrant = \"jwt_bearer\"\nself_issued = true\n\
+             [[providers]]\nname = \"plain\"\nkind = \"anthropic\"\n\
+             [providers.oauth]\ngrant = \"client_credentials\"\nclient_id = \"a\"\n\
+             client_secret = \"b\"\ntoken_url = \"https://idp.test/token\"\n"
+        ))
+        .expect("config parses");
+        let engine = Engine::new(
+            &config,
+            Arc::new(ProviderRegistry::new()),
+            EventBus::new(16),
+            Arc::new(Pricing::bundled().expect("bundled prices")),
+            None,
+        );
+        let topo = engine.topology();
+        let wif = topo.build_cx("wif", "r", Some("alice"));
+        assert_eq!(wif.principal.as_deref(), Some("alice"));
+        let self_issued = wif.oauth.as_ref().unwrap().self_issued.clone().unwrap();
+        assert_eq!(self_issued.provider, "wif");
+        assert_eq!(self_issued.issuer.algorithm, "RS256");
+        assert_eq!(topo.build_cx("plain", "r", Some("alice")).principal, None);
+    }
+
     #[tokio::test]
     async fn install_topology_builds_oauth_providers_and_hands_them_their_settings() {
         let engine = engine_with(&[("p", false, false)]);

@@ -197,6 +197,7 @@ fn build_config(topo: &Topology) -> Config {
         keys: Vec::new(),
         control: Default::default(),
         oauth: Default::default(),
+        issuer: None,
     }
 }
 

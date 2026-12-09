@@ -57,6 +57,10 @@ pub struct AppState {
     /// its JWKS pull and introspector into this handle after the state is built.
     #[cfg(feature = "oauth")]
     pub oauth: Option<Arc<crate::oauth::OAuthVerifier>>,
+    /// `[issuer] serve_discovery`: the pre-rendered OIDC discovery document and JWKS. `None` ⇒ the
+    /// routes are not mounted.
+    #[cfg(feature = "oauth")]
+    pub issuer_docs: Option<Arc<crate::issuer::IssuerDocs>>,
     pub events: EventBus,
     /// SHA-256 digest of the resolved admin token — the plaintext token is never held in memory.
     /// `None` ⇒ the read-only admin surface is disabled.
@@ -85,6 +89,22 @@ pub fn build_state_with(
     registry: Arc<ProviderRegistry>,
     interceptor: Option<Arc<dyn crate::engine::Interceptor>>,
 ) -> Result<AppState, Box<dyn std::error::Error + Send + Sync>> {
+    // `[issuer]`: refuse an unusable signing key before anything serves, so a self_issued provider
+    // never starts without the key it signs with.
+    #[cfg(feature = "oauth")]
+    let issuer_docs = match &config.issuer {
+        Some(c) => {
+            crate::issuer::resolve_key(c).map_err(|e| format!("invalid [issuer] config: {e}"))?;
+            crate::issuer::docs(c)
+                .map_err(|e| format!("invalid [issuer] config: {e}"))?
+                .map(Arc::new)
+        }
+        None => None,
+    };
+    #[cfg(not(feature = "oauth"))]
+    if config.issuer.is_some() {
+        return Err("[issuer] is configured but this build lacks the `oauth` feature".into());
+    }
     let events = EventBus::new(config.server.event_buffer);
     let pricing = Arc::new(Pricing::bundled()?);
     let keys = Arc::new(KeyStore::from_config(&config.keys));
@@ -124,6 +144,8 @@ pub fn build_state_with(
         keys,
         #[cfg(feature = "oauth")]
         oauth,
+        #[cfg(feature = "oauth")]
+        issuer_docs,
         events,
         admin_token,
         max_body_bytes: config.server.max_body_bytes,
@@ -135,7 +157,7 @@ pub fn build_state_with(
 /// Every mounted admin endpoint is read-only — there is no mutation surface (the control plane is
 /// outbound; the core pulls state, it is never pushed to).
 pub fn build_router(state: AppState) -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/healthz", get(healthz))
         .route("/v1/openapi.json", get(openapi_spec))
         .route("/v1/chat/completions", post(chat_completions))
@@ -158,11 +180,48 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/batches/{id}/results", get(batch_results))
         .route("/admin/routes", get(admin_routes))
         .route("/admin/health", get(admin_health))
-        .route("/admin/keys", get(admin_list_keys))
+        .route("/admin/keys", get(admin_list_keys));
+    // `[issuer] serve_discovery`: public, unauthenticated, read-only (public keys only).
+    #[cfg(feature = "oauth")]
+    let router = match state.issuer_docs.clone() {
+        Some(docs) => router
+            .route(&docs.discovery_path, get(issuer_discovery))
+            .route(&docs.jwks_path, get(issuer_jwks)),
+        None => router,
+    };
+    router
         // Accept base64-inlined multimodal images (a data: URI easily exceeds axum's 2 MiB default,
         // which would 413 the whole request). Sized by `[server].max_body_bytes`.
         .layer(DefaultBodyLimit::max(state.max_body_bytes))
         .with_state(state)
+}
+
+/// `GET <issuer>/.well-known/openid-configuration`.
+#[cfg(feature = "oauth")]
+async fn issuer_discovery(State(state): State<AppState>) -> Response {
+    issuer_document(state.issuer_docs.as_ref().map(|d| d.discovery.clone()))
+}
+
+/// `GET <issuer>/.well-known/jwks.json`.
+#[cfg(feature = "oauth")]
+async fn issuer_jwks(State(state): State<AppState>) -> Response {
+    issuer_document(state.issuer_docs.as_ref().map(|d| d.jwks.clone()))
+}
+
+#[cfg(feature = "oauth")]
+fn issuer_document(body: Option<String>) -> Response {
+    match body {
+        Some(body) => (
+            [
+                (axum::http::header::CONTENT_TYPE, "application/json"),
+                // Upstreams cache the keys anyway; five minutes keeps a rotation visible soon.
+                (axum::http::header::CACHE_CONTROL, "public, max-age=300"),
+            ],
+            body,
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 /// Build everything and serve until the process is told to stop. A convenience wrapper for embedding
@@ -609,7 +668,7 @@ async fn handle_realtime(
     request_id: String,
     now: u64,
 ) {
-    if let Some(target) = state.engine.realtime_target(&model, &request_id, now) {
+    if let Some(target) = state.engine.realtime_target(&model, &key, &request_id, now) {
         run_native_realtime(state, socket, target, model, key, request_id).await;
     } else {
         rt_session::run_bridge(
@@ -1281,7 +1340,7 @@ async fn list_models(
     let mut catalogs = HashMap::new();
     for provider in provider_names {
         let request_id = next_request_id(&state.request_seq);
-        if let Ok(models) = engine.provider_models(&provider, &request_id).await {
+        if let Ok(models) = engine.provider_models(&provider, &key, &request_id).await {
             catalogs.insert(provider, models);
         }
     }
