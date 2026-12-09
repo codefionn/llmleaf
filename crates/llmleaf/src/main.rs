@@ -28,6 +28,10 @@ impl ProviderFactory for FirstPartyFactory {
     fn build(&self, kind: &str) -> Option<Arc<dyn Provider>> {
         llmleaf_providers::build(kind, &self.transports)
     }
+
+    fn build_oauth(&self, kind: &str) -> Result<Arc<dyn Provider>, String> {
+        llmleaf_providers::build_oauth(kind, &self.transports)
+    }
 }
 
 /// Embedded dev config used only when no config file is present, so `cargo run` works out of the box.
@@ -90,15 +94,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     });
     let mut registry = ProviderRegistry::new();
     for p in &config.providers {
-        let provider = factory.build(&p.kind).ok_or_else(|| {
-            format!(
-                "unknown provider kind '{}' for '{}'. known kinds: {:?}",
-                p.kind,
-                p.name,
-                llmleaf_providers::known_kinds()
-            )
-        })?;
-        tracing::info!(name = %p.name, kind = %p.kind, "registered provider");
+        let provider = if p.oauth.is_some() {
+            // `[providers.oauth]`: wrap the instance so it mints and refreshes upstream OAuth 2 tokens.
+            factory
+                .build_oauth(&p.kind)
+                .map_err(|e| format!("provider '{}': {e}", p.name))?
+        } else {
+            factory.build(&p.kind).ok_or_else(|| {
+                format!(
+                    "unknown provider kind '{}' for '{}'. known kinds: {:?}",
+                    p.kind,
+                    p.name,
+                    llmleaf_providers::known_kinds()
+                )
+            })?
+        };
+        tracing::info!(name = %p.name, kind = %p.kind, oauth = p.oauth.is_some(), "registered provider");
         registry.register(p.name.clone(), provider);
     }
 

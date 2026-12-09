@@ -9,9 +9,10 @@
 //!     `https://aiplatform.googleapis.com` when `location = "global"`, which still keeps `locations/global`
 //!     in the path).
 //!   - **auth** — a Google OAuth2 bearer (`Authorization: Bearer <token>`, `cloud-platform` scope), not
-//!     AI Studio's `x-goog-api-key`. The operator supplies an access token as the instance `credential`
-//!     (e.g. `env:` from `gcloud auth print-access-token` or an ADC sidecar) and keeps it fresh; the
-//!     proxy mints nothing (no service-account private key handled in-process).
+//!     AI Studio's `x-goog-api-key`. Either the operator supplies an access token as the instance
+//!     `credential` (e.g. `env:` from `gcloud auth print-access-token`) and keeps it fresh, or a
+//!     `[providers.oauth]` block lets the proxy mint and refresh tokens itself (a service-account key
+//!     or an `authorized_user` credentials file; see `crate::oauth`).
 //!   - **embeddings** — Vertex uses the `:predict` shape (`instances[].content` + `predictions[].
 //!     embeddings.values`), a different dialect than AI Studio's `batchEmbedContents`, mapped here.
 //!   - **model listing** — the `v1beta1` publisher-models catalog, which reports no generation methods,
@@ -27,13 +28,14 @@ use llmleaf_model::{
     ChatRequest, Embedding, EmbeddingRequest, EmbeddingResponse, ModelError, ModelInfo,
     ResponseStream, Usage,
 };
-use llmleaf_provider::{Provider, ProviderCx};
+use llmleaf_provider::{OAuthDefaults, Provider, ProviderCx};
 use serde_json::{json, Map, Value};
 
 use std::sync::Arc;
 
 use crate::gemini::{
-    ensure_supported, gemini_sse_to_stream, gemini_to_chunks, query_escape, request_to_gemini,
+    ensure_supported, gemini_sse_to_stream, gemini_to_chunks, google_oauth_defaults,
+    google_oauth_headers, query_escape, request_to_gemini,
 };
 use crate::http::{post_json, send_checked};
 use crate::transport::{HttpRequest, HttpTransport, Transports};
@@ -92,10 +94,12 @@ impl VertexProvider {
         ))
     }
 
-    /// Apply Vertex's OAuth2 bearer auth. The operator supplies the access token as the instance
-    /// credential and refreshes it out-of-band; the proxy sends it verbatim and mints nothing.
+    /// Apply Vertex's OAuth2 bearer auth. The token is either the static instance credential (kept
+    /// fresh out-of-band) or one the OAuth wrapper minted from `[providers.oauth]`; with the latter,
+    /// `settings.quota_project` adds `x-goog-user-project`.
     fn auth(&self, req: HttpRequest, cx: &ProviderCx) -> HttpRequest {
         match &cx.credential {
+            Some(token) if cx.uses_oauth() => google_oauth_headers(req.bearer(token), cx),
             Some(token) => req.bearer(token),
             None => req,
         }
@@ -106,6 +110,10 @@ impl VertexProvider {
 impl Provider for VertexProvider {
     fn name(&self) -> &str {
         "vertex"
+    }
+
+    fn oauth_defaults(&self, _cx: &ProviderCx) -> Option<OAuthDefaults> {
+        Some(google_oauth_defaults())
     }
 
     /// Enumerate Google's foundation (publisher) models via the Model Garden listing

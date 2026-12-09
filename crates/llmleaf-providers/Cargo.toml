@@ -25,5 +25,7 @@ compio.workspace = true
 cyper.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
+# Signs the RS256 assertion of the upstream OAuth 2 JWT-bearer grant (service-account keys). See oauth.rs.
+jsonwebtoken.workspace = true
 # Native realtime upstream (OpenAI Realtime WS): `tokio` for the duplex pump tasks, tungstenite client.
 tokio.workspace = true

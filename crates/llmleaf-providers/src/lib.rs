@@ -41,6 +41,7 @@ mod lmstudio;
 mod meta;
 mod mock;
 mod moonshot;
+mod oauth;
 mod ollama;
 mod openai_responses_wire;
 mod openai_wire;
@@ -74,6 +75,7 @@ pub use lmstudio::LmStudioProvider;
 pub use meta::MetaProvider;
 pub use mock::EchoProvider;
 pub use moonshot::MoonshotProvider;
+pub use oauth::OAuthProvider;
 pub use ollama::OllamaProvider;
 pub use openai_responses_wire::ResponsesFlavor;
 pub use transport::{
@@ -118,6 +120,32 @@ pub fn build(kind: &str, transports: &Transports) -> Option<Arc<dyn Provider>> {
                     .map(|p| Arc::new(p) as Arc<dyn Provider>)
             }),
     }
+}
+
+/// Instantiate `kind` wrapped in [`OAuthProvider`], for an instance with a `[providers.oauth]` block.
+/// `Err` when the kind is unknown or its upstream does not accept OAuth 2 access tokens, naming the
+/// kinds that do.
+pub fn build_oauth(kind: &str, transports: &Transports) -> Result<Arc<dyn Provider>, String> {
+    let inner = build(kind, transports).ok_or_else(|| format!("unknown provider kind '{kind}'"))?;
+    if inner
+        .oauth_defaults(&llmleaf_provider::ProviderCx::default())
+        .is_none()
+    {
+        return Err(format!(
+            "provider kind '{kind}' does not accept OAuth 2 access tokens upstream (kinds that do: {})",
+            oauth_kinds(transports).join(", ")
+        ));
+    }
+    Ok(Arc::new(OAuthProvider::new(inner, transports.http.clone())))
+}
+
+/// The known kinds whose upstream accepts OAuth 2 access tokens (for diagnostics).
+pub fn oauth_kinds(transports: &Transports) -> Vec<&'static str> {
+    let cx = llmleaf_provider::ProviderCx::default();
+    known_kinds()
+        .into_iter()
+        .filter(|kind| build(kind, transports).is_some_and(|p| p.oauth_defaults(&cx).is_some()))
+        .collect()
 }
 
 /// The set of `kind`s this build knows how to instantiate (for diagnostics).

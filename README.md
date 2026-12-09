@@ -57,6 +57,33 @@ Please use web sockets, it fixes latency and prompt caching issues.
   `minimax-token-plan` is an alias of `minimax` (only the key differs).
 - `echo` for local testing.
 
+### Upstream OAuth 2
+
+Providers whose upstream takes OAuth 2 access tokens can authenticate with them instead of a static
+key: Azure OpenAI (Microsoft Entra ID), Vertex AI and the Gemini API (Google service accounts or
+user credentials), Databricks (OAuth M2M), Hugging Face (OAuth apps), and another llmleaf node that
+validates JWTs with `[oauth]`. Add a `[providers.oauth]` block and llmleaf mints the token,
+caches it, and refreshes it before it expires. The kind fills in its identity platform's token
+endpoint and scope, so the block usually holds only your client credentials:
+
+```toml
+[[providers]]
+name = "azure"
+kind = "azure-openai"
+endpoint = "https://my-resource.openai.azure.com"
+settings = { tenant_id = "00000000-0000-0000-0000-000000000000" }
+
+[providers.oauth]
+grant = "client_credentials"
+client_id = "env:AZURE_CLIENT_ID"
+client_secret = "env:AZURE_CLIENT_SECRET"
+```
+
+Grants: `client_credentials`, `refresh_token` (a rotated refresh token is kept), and `jwt_bearer`
+(an RS256 assertion, the service-account flow). A Google JSON key file works as is:
+`credentials_file = "/etc/llmleaf/sa.json"`. A kind that only takes static keys refuses the block at
+startup. `llmleaf.example.toml` lists every field.
+
 ## Quick start
 
 ```sh

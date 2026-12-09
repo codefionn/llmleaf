@@ -24,7 +24,7 @@ use llmleaf_model::{
     ModelInfo, RerankRequest, RerankResponse, ResponseStream, SpeechRequest, TranscriptionRequest,
     TranscriptionResponse, VoiceInfo,
 };
-use llmleaf_provider::{Provider, ProviderCx, RealtimeParams, RealtimePeer};
+use llmleaf_provider::{OAuthDefaults, Provider, ProviderCx, RealtimeParams, RealtimePeer};
 use serde_json::{json, Value};
 
 use std::sync::Arc;
@@ -81,6 +81,11 @@ impl LlmleafProvider {
 impl Provider for LlmleafProvider {
     fn name(&self) -> &str {
         "llmleaf"
+    }
+
+    /// An upstream node with `[oauth]` accepts JWT bearers from its identity provider.
+    fn oauth_defaults(&self, cx: &ProviderCx) -> Option<OAuthDefaults> {
+        self.compat.oauth_defaults(cx)
     }
 
     async fn chat(&self, req: ChatRequest, cx: &ProviderCx) -> Result<ResponseStream, ModelError> {

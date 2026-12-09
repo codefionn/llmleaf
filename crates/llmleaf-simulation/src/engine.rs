@@ -164,6 +164,7 @@ fn build_config(topo: &Topology) -> Config {
             settings: Default::default(),
             limits: None,
             model_limits: Default::default(),
+            oauth: None,
         })
         .collect();
 

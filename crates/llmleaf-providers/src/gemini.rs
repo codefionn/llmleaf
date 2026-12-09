@@ -2,7 +2,8 @@
 //!
 //! Distinct dialect: turns are `contents` with `parts`, roles are `user`/`model` (no system role —
 //! system text goes in `systemInstruction`), sampling lives under `generationConfig`, and the key is
-//! sent in the `x-goog-api-key` header. All mapped here.
+//! sent in the `x-goog-api-key` header (an OAuth 2 access token from `[providers.oauth]` goes as a
+//! bearer instead). All mapped here.
 //!
 //! The documented mappings that are not one-to-one (principle 7):
 //! - **Tool results.** Every run of consecutive tool messages becomes ONE `user` content holding one
@@ -38,7 +39,7 @@ use llmleaf_model::{
     EmbeddingResponse, FinishReason, Message, Modality, ModelError, ModelInfo, ResponseStream,
     Role, StreamChunk, Thinking, ToolCall, ToolCallDelta, ToolChoice, ToolDef, Usage,
 };
-use llmleaf_provider::{Provider, ProviderCx};
+use llmleaf_provider::{OAuthClientAuth, OAuthDefaults, Provider, ProviderCx};
 use serde_json::{json, Map, Value};
 
 use std::sync::Arc;
@@ -50,6 +51,26 @@ const DEFAULT_ENDPOINT: &str = "https://generativelanguage.googleapis.com/v1beta
 
 pub struct GeminiProvider {
     http: Arc<dyn HttpTransport>,
+}
+
+/// Google's OAuth 2 token endpoint and the scope both the Gemini API and Vertex AI accept. Google's
+/// endpoint takes client credentials as form fields.
+pub(crate) fn google_oauth_defaults() -> OAuthDefaults {
+    OAuthDefaults {
+        token_url: Some("https://oauth2.googleapis.com/token".into()),
+        scope: Some("https://www.googleapis.com/auth/cloud-platform".into()),
+        client_auth: Some(OAuthClientAuth::Post),
+    }
+}
+
+/// Add `x-goog-user-project` from `settings.quota_project` to an OAuth-authenticated Google request.
+/// User credentials (an `authorized_user` refresh token) need it to name the project that is billed
+/// and whose quota applies; service-account tokens carry their own project and may leave it unset.
+pub(crate) fn google_oauth_headers(req: HttpRequest, cx: &ProviderCx) -> HttpRequest {
+    match cx.setting_str("quota_project").filter(|p| !p.is_empty()) {
+        Some(project) => req.header("x-goog-user-project", project),
+        None => req,
+    }
 }
 
 impl GeminiProvider {
@@ -68,9 +89,12 @@ impl GeminiProvider {
             .to_string()
     }
 
-    /// Apply Gemini's header auth (`x-goog-api-key`). Shared by chat, embeddings, and batch.
+    /// Apply Gemini's auth. Shared by chat, embeddings, model listing, and batch. A static API key
+    /// rides the `x-goog-api-key` header (it keeps the key out of URLs and logs; `?key=` is the
+    /// documented alternative). An OAuth 2 access token is a bearer instead.
     fn auth(&self, req: HttpRequest, cx: &ProviderCx) -> HttpRequest {
         match &cx.credential {
+            Some(token) if cx.uses_oauth() => google_oauth_headers(req.bearer(token), cx),
             Some(cred) => req.header("x-goog-api-key", cred),
             None => req,
         }
@@ -81,6 +105,11 @@ impl GeminiProvider {
 impl Provider for GeminiProvider {
     fn name(&self) -> &str {
         "gemini"
+    }
+
+    /// The Gemini API takes Google OAuth 2 access tokens as well as API keys.
+    fn oauth_defaults(&self, _cx: &ProviderCx) -> Option<OAuthDefaults> {
+        Some(google_oauth_defaults())
     }
 
     /// Enumerate Gemini's catalog via `GET /v1beta/models` (header `x-goog-api-key`). The response is
@@ -127,11 +156,7 @@ impl Provider for GeminiProvider {
         let url = format!("{endpoint}/models/{}:{method}", req.model);
         let body = request_to_gemini(&req);
 
-        let mut http_req = HttpRequest::post(&url).json(body);
-        if let Some(cred) = &cx.credential {
-            // Header auth keeps the key out of URLs/logs (query `?key=` is the documented alternative).
-            http_req = http_req.header("x-goog-api-key", cred);
-        }
+        let http_req = self.auth(HttpRequest::post(&url).json(body), cx);
 
         if use_stream {
             let resp = send_checked(&*self.http, http_req).await?;
@@ -163,10 +188,7 @@ impl Provider for GeminiProvider {
         let task_type = cx.setting_str("task_type");
         let body = embedding_request_to_gemini(&req, task_type);
 
-        let mut http_req = HttpRequest::post(&url).json(body);
-        if let Some(cred) = &cx.credential {
-            http_req = http_req.header("x-goog-api-key", cred);
-        }
+        let http_req = self.auth(HttpRequest::post(&url).json(body), cx);
 
         let value = post_json(&*self.http, http_req).await?;
         Ok(gemini_to_embeddings(value, &req.model))

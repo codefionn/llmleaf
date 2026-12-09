@@ -57,7 +57,22 @@ impl Config {
         let cfg: Config = toml::from_str(s)?;
         cfg.control.validate()?;
         cfg.validate_keys()?;
+        cfg.validate_providers()?;
         Ok(cfg)
+    }
+
+    /// Post-parse integrity check on `[[providers]]`: every `[providers.oauth]` block names a grant
+    /// and carries the fields that grant needs, so a half-configured OAuth client fails at load
+    /// instead of on the first request.
+    fn validate_providers(&self) -> Result<(), ConfigError> {
+        for p in &self.providers {
+            if let Some(oauth) = &p.oauth {
+                oauth.validate().map_err(|e| {
+                    ConfigError::Invalid(format!("[providers.oauth] of '{}': {e}", p.name))
+                })?;
+            }
+        }
+        Ok(())
     }
 
     /// Post-parse integrity check on `[[keys]]`: key ids are unique, and so are the *display* ids
@@ -202,6 +217,199 @@ pub struct ProviderConfig {
     /// per-model limits.
     #[serde(default)]
     pub model_limits: HashMap<String, RateLimitConfig>,
+    /// Upstream OAuth 2: authenticate to this provider with short-lived access tokens minted from
+    /// these client settings instead of the static `credential`. Only kinds whose upstream accepts
+    /// OAuth 2 tokens allow it (the binary refuses the rest at startup). See [`ProviderOAuthConfig`].
+    #[serde(default)]
+    pub oauth: Option<ProviderOAuthConfig>,
+}
+
+/// `[providers.oauth]`: how a provider instance obtains upstream OAuth 2 access tokens. Pure data;
+/// the token request and the token cache live in the providers crate (principle 2), and the core
+/// only carries the resolved settings to the provider through `ProviderCx`.
+///
+/// ```toml
+/// [providers.oauth]
+/// grant = "client_credentials"          # | "refresh_token" | "jwt_bearer"
+/// token_url = "https://login.example.com/oauth2/token"   # optional when the kind has a default
+/// client_id = "env:CLIENT_ID"
+/// client_secret = "env:CLIENT_SECRET"
+/// scope = "api://upstream/.default"     # optional when the kind has a default
+/// ```
+///
+/// A JSON credentials file (`credentials_file`, the common `service_account` / `authorized_user` key
+/// file format) can stand in for the grant fields; the providers crate reads it.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderOAuthConfig {
+    /// The grant. May be omitted only when `credentials_file` is set (the file's `type` decides).
+    #[serde(default)]
+    pub grant: Option<OAuthGrantKind>,
+    /// Token endpoint. Omitted ⇒ the provider kind's default, or the credentials file's `token_uri`.
+    #[serde(default)]
+    pub token_url: Option<String>,
+    /// OAuth client id. `env:VAR` indirection applies.
+    #[serde(default)]
+    pub client_id: Option<Secret>,
+    /// OAuth client secret. `env:VAR` indirection applies.
+    #[serde(default)]
+    pub client_secret: Option<Secret>,
+    /// Long-lived refresh token for the `refresh_token` grant. `env:VAR` indirection applies. A
+    /// rotated refresh token returned by the token endpoint replaces it in memory.
+    #[serde(default)]
+    pub refresh_token: Option<Secret>,
+    /// `jwt_bearer`: the assertion issuer (`iss`), e.g. a service account's email.
+    #[serde(default)]
+    pub issuer: Option<String>,
+    /// `jwt_bearer`: the assertion subject (`sub`) for delegated access. Omitted ⇒ no `sub` claim.
+    #[serde(default)]
+    pub subject: Option<String>,
+    /// `jwt_bearer`: the PEM RSA private key that signs the assertion (RS256). `env:VAR` applies.
+    #[serde(default)]
+    pub private_key: Option<Secret>,
+    /// `jwt_bearer`: the assertion's `kid` header.
+    #[serde(default)]
+    pub key_id: Option<String>,
+    /// Path to a JSON credentials file (`service_account` or `authorized_user` key file format), read
+    /// on each token request so a rotated file takes effect at the next refresh.
+    #[serde(default)]
+    pub credentials_file: Option<String>,
+    /// Space-separated scopes. Omitted ⇒ the provider kind's default (if any).
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// Extra `audience` parameter on the token request (Auth0 and similar).
+    #[serde(default)]
+    pub audience: Option<String>,
+    /// RFC 8707 `resource` parameter on the token request.
+    #[serde(default)]
+    pub resource: Option<String>,
+    /// How the client authenticates to the token endpoint: `"basic"` (HTTP Basic) or `"post"` (form
+    /// fields). Omitted ⇒ the provider kind's default, else `"basic"`.
+    #[serde(default)]
+    pub client_auth: Option<OAuthClientAuthKind>,
+    /// Refresh this many seconds before the access token expires (default 300).
+    #[serde(default = "default_oauth_refresh_skew_secs")]
+    pub refresh_skew_secs: u64,
+}
+
+/// `[providers.oauth].grant`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OAuthGrantKind {
+    ClientCredentials,
+    RefreshToken,
+    JwtBearer,
+}
+
+/// `[providers.oauth].client_auth`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OAuthClientAuthKind {
+    Basic,
+    Post,
+}
+
+impl ProviderOAuthConfig {
+    /// Check that the grant is named (or implied by a credentials file) and that its required fields
+    /// are present. Runs at config load and on every pulled topology provider.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(url) = &self.token_url {
+            if !(url.starts_with("https://") || url.starts_with("http://")) {
+                return Err(format!("token_url '{url}' must be an http(s) URL"));
+            }
+        }
+        if self.credentials_file.is_some() {
+            // The file carries the grant's credentials; a second source would leave it ambiguous
+            // which one is used.
+            let clashing = [
+                ("client_secret", self.client_secret.is_some()),
+                ("refresh_token", self.refresh_token.is_some()),
+                ("issuer", self.issuer.is_some()),
+                ("private_key", self.private_key.is_some()),
+                ("key_id", self.key_id.is_some()),
+            ];
+            if let Some((field, _)) = clashing.iter().find(|(_, set)| *set) {
+                return Err(format!(
+                    "credentials_file supplies the grant credentials; remove `{field}`"
+                ));
+            }
+            if self.grant == Some(OAuthGrantKind::ClientCredentials) {
+                return Err(
+                    "credentials_file runs the jwt_bearer or refresh_token grant, not \
+                     client_credentials"
+                        .into(),
+                );
+            }
+            return Ok(());
+        }
+        let missing = |field: &str| Err(format!("grant needs `{field}`"));
+        match self.grant {
+            None => Err(
+                "set `grant` (client_credentials, refresh_token, or jwt_bearer) or \
+                         `credentials_file`"
+                    .into(),
+            ),
+            Some(OAuthGrantKind::ClientCredentials) => {
+                if self.client_id.is_none() {
+                    return missing("client_id");
+                }
+                if self.client_secret.is_none() {
+                    return missing("client_secret");
+                }
+                Ok(())
+            }
+            Some(OAuthGrantKind::RefreshToken) => {
+                if self.refresh_token.is_none() {
+                    return missing("refresh_token");
+                }
+                Ok(())
+            }
+            Some(OAuthGrantKind::JwtBearer) => {
+                if self.issuer.is_none() {
+                    return missing("issuer");
+                }
+                if self.private_key.is_none() {
+                    return missing("private_key");
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Read every `env:` reference and hand back the provider-facing settings. An unset variable
+    /// leaves its field empty; the token request then fails with a message naming the field.
+    pub fn resolve(&self) -> llmleaf_provider::OAuthClientConfig {
+        use llmleaf_provider::{OAuthClientAuth, OAuthGrant};
+        let secret = |s: &Option<Secret>| s.as_ref().and_then(Secret::resolve);
+        llmleaf_provider::OAuthClientConfig {
+            grant: self.grant.map(|g| match g {
+                OAuthGrantKind::ClientCredentials => OAuthGrant::ClientCredentials,
+                OAuthGrantKind::RefreshToken => OAuthGrant::RefreshToken,
+                OAuthGrantKind::JwtBearer => OAuthGrant::JwtBearer,
+            }),
+            token_url: self.token_url.clone(),
+            client_id: secret(&self.client_id),
+            client_secret: secret(&self.client_secret),
+            refresh_token: secret(&self.refresh_token),
+            issuer: self.issuer.clone(),
+            subject: self.subject.clone(),
+            private_key: secret(&self.private_key),
+            key_id: self.key_id.clone(),
+            credentials_file: self.credentials_file.clone(),
+            scope: self.scope.clone(),
+            audience: self.audience.clone(),
+            resource: self.resource.clone(),
+            client_auth: self.client_auth.map(|a| match a {
+                OAuthClientAuthKind::Basic => OAuthClientAuth::Basic,
+                OAuthClientAuthKind::Post => OAuthClientAuth::Post,
+            }),
+            refresh_skew_secs: self.refresh_skew_secs,
+        }
+    }
+}
+
+fn default_oauth_refresh_skew_secs() -> u64 {
+    300
 }
 
 /// Node-local rate limits for one scope (a provider instance, or one of its models). Each dimension is
@@ -957,6 +1165,74 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, ConfigError::Invalid(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn provider_oauth_block_parses_and_resolves_env_secrets() {
+        std::env::set_var("LLMLEAF_TEST_OAUTH_SECRET", "from-env");
+        let cfg = Config::from_toml_str(
+            r#"
+            [[providers]]
+            name = "azure-main"
+            kind = "azure-openai"
+            endpoint = "https://res.openai.azure.com"
+            settings = { tenant_id = "tenant-1" }
+
+            [providers.oauth]
+            grant = "client_credentials"
+            client_id = "app"
+            client_secret = "env:LLMLEAF_TEST_OAUTH_SECRET"
+            client_auth = "post"
+            "#,
+        )
+        .expect("oauth provider parses");
+        let oauth = cfg.providers[0].oauth.as_ref().expect("oauth block");
+        assert_eq!(oauth.grant, Some(OAuthGrantKind::ClientCredentials));
+        assert_eq!(oauth.refresh_skew_secs, 300);
+        let resolved = oauth.resolve();
+        assert_eq!(resolved.client_secret.as_deref(), Some("from-env"));
+        assert_eq!(
+            resolved.client_auth,
+            Some(llmleaf_provider::OAuthClientAuth::Post)
+        );
+        assert!(
+            !format!("{resolved:?}").contains("from-env"),
+            "Debug redacts secrets"
+        );
+    }
+
+    #[test]
+    fn provider_oauth_block_is_validated_at_load() {
+        let load = |block: &str| {
+            Config::from_toml_str(&format!(
+                "[[providers]]\nname = \"p\"\nkind = \"vertex\"\n[providers.oauth]\n{block}"
+            ))
+        };
+        let err = |block: &str| load(block).expect_err(block).to_string();
+
+        assert!(err("scope = \"x\"").contains("set `grant`"));
+        assert!(err("grant = \"client_credentials\"\nclient_id = \"a\"").contains("client_secret"));
+        assert!(err("grant = \"refresh_token\"").contains("refresh_token"));
+        assert!(err("grant = \"jwt_bearer\"\nissuer = \"svc\"").contains("private_key"));
+        assert!(err("credentials_file = \"/k.json\"\nprivate_key = \"k\"")
+            .contains("remove `private_key`"));
+        assert!(
+            err("credentials_file = \"/k.json\"\ngrant = \"client_credentials\"")
+                .contains("not client_credentials")
+        );
+        assert!(
+            err("grant = \"refresh_token\"\nrefresh_token = \"r\"\ntoken_url = \"idp\"")
+                .contains("http(s) URL")
+        );
+        assert!(
+            load("grant = \"refresh_token\"\nrefresh_tokn = \"r\"").is_err(),
+            "unknown fields are rejected"
+        );
+
+        load("credentials_file = \"/etc/llmleaf/sa.json\"")
+            .expect("a credentials file alone is enough");
+        load("grant = \"jwt_bearer\"\nissuer = \"svc\"\nprivate_key = \"env:SA_KEY\"")
+            .expect("jwt_bearer");
     }
 
     #[test]

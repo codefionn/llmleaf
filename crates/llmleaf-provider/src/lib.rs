@@ -180,6 +180,16 @@ pub trait Provider: Send + Sync {
         Err(unsupported(self.name(), "realtime"))
     }
 
+    /// Whether this provider's upstream accepts OAuth 2 access tokens, and the defaults it brings for
+    /// the token request (token endpoint, scope, client authentication). `None` (the default) means
+    /// the upstream only takes static keys, so a `[providers.oauth]` block on this kind is refused at
+    /// startup. Providers that return `Some` must send [`ProviderCx::credential`] as
+    /// `Authorization: Bearer` whenever [`ProviderCx::uses_oauth`] is true. `cx` lets a default
+    /// depend on the instance (a tenant id in settings, a workspace host in the endpoint).
+    fn oauth_defaults(&self, _cx: &ProviderCx) -> Option<OAuthDefaults> {
+        None
+    }
+
     /// A cheap liveness signal. Default: assume up. The core uses this only as one input to its own
     /// node-local health decisions (principle 9) — it is never authoritative across nodes.
     async fn health(&self) -> Health {
@@ -238,11 +248,24 @@ pub struct ProviderCx {
     pub endpoint: Option<String>,
     /// Free-form provider-specific settings from config (org id, api version, etc.).
     pub settings: Map<String, Value>,
+    /// Upstream OAuth 2 client settings for this instance (`[providers.oauth]`), already resolved from
+    /// any `env:` indirection. `Some` means the instance authenticates upstream with short-lived OAuth 2
+    /// access tokens instead of a static key: the OAuth wrapper in the providers crate mints and caches
+    /// the token and hands the inner provider a context whose [`Self::credential`] is that access token.
+    /// The inner provider then presents it as `Authorization: Bearer`, even when its static key rides a
+    /// bespoke header. See [`Self::uses_oauth`].
+    pub oauth: Option<Arc<OAuthClientConfig>>,
 }
 
 impl ProviderCx {
     pub fn setting_str(&self, key: &str) -> Option<&str> {
         self.settings.get(key).and_then(Value::as_str)
+    }
+
+    /// Whether [`Self::credential`] is an OAuth 2 access token (send it as `Authorization: Bearer`)
+    /// rather than the provider's static API key.
+    pub fn uses_oauth(&self) -> bool {
+        self.oauth.is_some()
     }
 
     /// Decide whether one chat call should use the provider's incremental upstream transport.
@@ -317,6 +340,110 @@ pub enum Health {
 pub trait ProviderFactory: Send + Sync {
     /// Instantiate the implementation registered for `kind`, or `None` when the kind is unknown.
     fn build(&self, kind: &str) -> Option<Arc<dyn Provider>>;
+
+    /// Instantiate `kind` wrapped so it authenticates upstream with OAuth 2 access tokens minted from
+    /// the instance's [`ProviderCx::oauth`] settings. Used for instances whose config carries a
+    /// `[providers.oauth]` block. `Err` names why it cannot: an unknown kind, or a kind whose upstream
+    /// does not take OAuth 2 tokens. The default refuses, so a factory without OAuth support never
+    /// silently sends a static key where the operator configured OAuth.
+    fn build_oauth(&self, kind: &str) -> Result<Arc<dyn Provider>, String> {
+        Err(format!(
+            "provider kind '{kind}' cannot use upstream OAuth 2 with this provider factory"
+        ))
+    }
+}
+
+/// How the client authenticates itself to the token endpoint (RFC 6749 §2.3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OAuthClientAuth {
+    /// `Authorization: Basic base64(client_id:client_secret)` (`client_secret_basic`).
+    Basic,
+    /// `client_id` and `client_secret` as form fields in the request body (`client_secret_post`).
+    Post,
+}
+
+/// The OAuth 2 grant used to obtain upstream access tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OAuthGrant {
+    /// RFC 6749 §4.4: trade a client id + secret for a token (machine-to-machine).
+    ClientCredentials,
+    /// RFC 6749 §6: trade a long-lived refresh token for a fresh access token.
+    RefreshToken,
+    /// RFC 7523 §2.1: sign a JWT assertion with a private key and trade it for a token (the service
+    /// account flow).
+    JwtBearer,
+}
+
+/// Resolved upstream OAuth 2 client settings for one provider instance: what `[providers.oauth]`
+/// says, with every `env:` reference already read. Data only; the providers crate owns the token
+/// request and the cache. Unset fields fall back to the provider's [`OAuthDefaults`] or, with a
+/// `credentials_file`, to that file.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct OAuthClientConfig {
+    /// The grant. `None` only when `credentials_file` is set: the file's `type` picks it.
+    pub grant: Option<OAuthGrant>,
+    /// Token endpoint. `None` uses the provider default or the credentials file's `token_uri`.
+    pub token_url: Option<String>,
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    pub refresh_token: Option<String>,
+    /// `jwt_bearer`: the assertion's `iss` (a service account's email).
+    pub issuer: Option<String>,
+    /// `jwt_bearer`: the assertion's `sub` (domain-wide delegation); omitted when unset.
+    pub subject: Option<String>,
+    /// `jwt_bearer`: the PEM-encoded RSA private key that signs the assertion (RS256).
+    pub private_key: Option<String>,
+    /// `jwt_bearer`: the `kid` header of the assertion.
+    pub key_id: Option<String>,
+    /// Path to a JSON credentials file (`service_account` or `authorized_user` key file format). Read
+    /// on each token request, so a rotated key on disk takes effect at the next refresh.
+    pub credentials_file: Option<String>,
+    /// Space-separated scopes. `None` uses the provider default.
+    pub scope: Option<String>,
+    /// Extra `audience` token-request parameter (Auth0 and similar).
+    pub audience: Option<String>,
+    /// RFC 8707 `resource` token-request parameter.
+    pub resource: Option<String>,
+    /// `None` uses the provider default, else [`OAuthClientAuth::Basic`].
+    pub client_auth: Option<OAuthClientAuth>,
+    /// Refresh this many seconds before the token expires.
+    pub refresh_skew_secs: u64,
+}
+
+// Never print secrets: the client secret, refresh token, and private key are redacted.
+impl std::fmt::Debug for OAuthClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redact = |o: &Option<String>| o.as_ref().map(|_| "****");
+        f.debug_struct("OAuthClientConfig")
+            .field("grant", &self.grant)
+            .field("token_url", &self.token_url)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &redact(&self.client_secret))
+            .field("refresh_token", &redact(&self.refresh_token))
+            .field("issuer", &self.issuer)
+            .field("subject", &self.subject)
+            .field("private_key", &redact(&self.private_key))
+            .field("key_id", &self.key_id)
+            .field("credentials_file", &self.credentials_file)
+            .field("scope", &self.scope)
+            .field("audience", &self.audience)
+            .field("resource", &self.resource)
+            .field("client_auth", &self.client_auth)
+            .field("refresh_skew_secs", &self.refresh_skew_secs)
+            .finish()
+    }
+}
+
+/// What a provider that accepts OAuth 2 tokens contributes to the token request when the operator
+/// leaves a field unset. See [`Provider::oauth_defaults`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OAuthDefaults {
+    /// The token endpoint, when the provider has a fixed or derivable one.
+    pub token_url: Option<String>,
+    /// The scope the upstream API wants.
+    pub scope: Option<String>,
+    /// How the provider's identity platform expects the client to authenticate.
+    pub client_auth: Option<OAuthClientAuth>,
 }
 
 /// The set of provider instances available to a node, keyed by their config name.

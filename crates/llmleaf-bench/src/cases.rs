@@ -776,6 +776,7 @@ fn register_lookups(suite: &mut Suite, state: &llmleaf_core::AppState) {
                 max_concurrent: Some(1_000_000),
             }),
             model_limits: Default::default(),
+            oauth: None,
         };
         let rl = RateLimiter::new(std::slice::from_ref(&provider));
         suite.bench(

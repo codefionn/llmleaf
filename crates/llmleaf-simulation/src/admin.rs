@@ -152,6 +152,7 @@ fn build_config(
             settings: Default::default(),
             limits: None,
             model_limits: Default::default(),
+            oauth: None,
         })
         .collect();
 

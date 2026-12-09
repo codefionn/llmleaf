@@ -157,9 +157,10 @@ credential = "env:MODEL_API_KEY"
 
 # Google Vertex AI — the enterprise Gemini surface (same generateContent dialect as `gemini`, but on
 # *-aiplatform.googleapis.com under your GCP project). Differences from `gemini`:
-#   - auth is an OAuth2 *bearer* (cloud-platform scope), NOT an API key. Supply a short-lived access
-#     token as the credential and keep it fresh out-of-band (e.g. `gcloud auth print-access-token`,
-#     an ADC sidecar, or Workload Identity). The proxy sends it verbatim and mints nothing.
+#   - auth is an OAuth2 *bearer* (cloud-platform scope), NOT an API key. Either supply a short-lived
+#     access token as the credential and keep it fresh out-of-band (e.g. `gcloud auth
+#     print-access-token`, an ADC sidecar, or Workload Identity), or add a `[providers.oauth]` block
+#     (below) and let llmleaf mint and refresh tokens from a service-account key.
 #   - `project` and `location` are REQUIRED in settings; the host is derived from the location
 #     (regional `https://{location}-aiplatform.googleapis.com`, or the bare global host when
 #     location = "global"). Override `endpoint` only to point at a proxy/private host.
@@ -173,6 +174,71 @@ settings = { project = "my-gcp-project", location = "us-central1" }
 #   settings = { project = "my-gcp-project", location = "global" }   # global endpoint
 # For embeddings, `task_type` (e.g. RETRIEVAL_DOCUMENT) and `auto_truncate` are operator-configurable:
 #   settings = { project = "my-gcp-project", location = "us-central1", task_type = "RETRIEVAL_DOCUMENT" }
+
+# --- Upstream OAuth 2 (`[providers.oauth]`) ----------------------------------------------------------
+# Kinds whose upstream takes OAuth 2 access tokens can mint them instead of using a static
+# `credential`: vertex, gemini, azure-openai, databricks, huggingface, and llmleaf (a node running
+# `[oauth]`). Any other kind refuses the block at startup. llmleaf caches the token, refreshes it
+# `refresh_skew_secs` (default 300) before expiry, keeps serving the current token if a refresh fails,
+# and fetches a new one after an upstream 401. The token goes out as `Authorization: Bearer`, also on
+# kinds whose static key uses another header (Azure `api-key`, Gemini `x-goog-api-key`).
+#
+# Fields (`env:VAR` works for client_id, client_secret, refresh_token, private_key):
+#   grant            = "client_credentials" | "refresh_token" | "jwt_bearer"
+#                      (may be omitted with credentials_file: the file's `type` decides)
+#   token_url        = token endpoint (defaults: Google for vertex/gemini; Entra for azure-openai with
+#                      settings.tenant_id; <workspace>/oidc/v1/token for databricks; Hugging Face's)
+#   client_id, client_secret          (client_credentials; optional for refresh_token)
+#   refresh_token                     (refresh_token)
+#   issuer, private_key, key_id, subject   (jwt_bearer: RS256 assertion, `sub` only if subject is set)
+#   credentials_file = Google JSON key: "service_account" runs jwt_bearer, "authorized_user" (what
+#                      `gcloud auth application-default login` writes) runs refresh_token. Re-read on
+#                      every refresh, so a rotated key file is picked up.
+#   scope            = space-separated (defaults: cloud-platform for Google, Cognitive Services for
+#                      Azure, all-apis for Databricks; a refresh_token grant sends only an explicit one)
+#   audience, resource                (extra token-request parameters; resource is RFC 8707)
+#   client_auth      = "basic" | "post" (default: post for Google/Azure, basic otherwise)
+#   refresh_skew_secs = 300
+#
+# Vertex with a service-account key file (Gemini works the same with kind = "gemini"; user
+# credentials there need settings.quota_project, sent as x-goog-user-project):
+#   [[providers]]
+#   name = "vertex-sa"
+#   kind = "vertex"
+#   settings = { project = "my-gcp-project", location = "us-central1" }
+#   [providers.oauth]
+#   credentials_file = "/etc/llmleaf/vertex-sa.json"
+#
+# Azure OpenAI with a Microsoft Entra ID app registration (needs the "Cognitive Services OpenAI User"
+# role on the resource):
+#   [[providers]]
+#   name = "azure-entra"
+#   kind = "azure-openai"
+#   endpoint = "https://my-resource.openai.azure.com"
+#   settings = { tenant_id = "00000000-0000-0000-0000-000000000000" }
+#   [providers.oauth]
+#   grant = "client_credentials"
+#   client_id = "env:AZURE_CLIENT_ID"
+#   client_secret = "env:AZURE_CLIENT_SECRET"
+#
+# Databricks with a service principal (OAuth M2M; the token URL comes from the endpoint's host):
+#   [[providers]]
+#   name = "databricks-sp"
+#   kind = "databricks"
+#   endpoint = "https://WORKSPACE.cloud.databricks.com/ai-gateway/mlflow/v1"
+#   [providers.oauth]
+#   grant = "client_credentials"
+#   client_id = "env:DATABRICKS_CLIENT_ID"
+#   client_secret = "env:DATABRICKS_CLIENT_SECRET"
+#
+# Another llmleaf node that validates JWTs from your IdP (no default token URL: name it):
+#   [providers.oauth]
+#   grant = "client_credentials"
+#   token_url = "https://idp.example.com/oauth2/token"
+#   client_id = "env:LLMLEAF_HOP_CLIENT_ID"
+#   client_secret = "env:LLMLEAF_HOP_CLIENT_SECRET"
+#   scope = "llmleaf"
+#   audience = "llmleaf"
 
 [[providers]]
 name = "groq"

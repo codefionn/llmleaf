@@ -15,7 +15,9 @@ use llmleaf_model::{
     RerankRequest, RerankResponse, ResponseStream, SpeechRequest, Thinking, TranscriptionRequest,
     TranscriptionResponse, VoiceInfo,
 };
-use llmleaf_provider::{Provider, ProviderCx, RealtimeParams, RealtimePeer};
+use llmleaf_provider::{
+    OAuthClientAuth, OAuthDefaults, Provider, ProviderCx, RealtimeParams, RealtimePeer,
+};
 use serde_json::{json, Map, Value};
 
 use std::sync::Arc;
@@ -44,6 +46,22 @@ pub enum AuthStyle {
     Bearer,
     /// A bespoke header carrying the raw key (e.g. Azure's `api-key`).
     ApiKeyHeader(&'static str),
+}
+
+/// A brand's upstream OAuth 2 support: whether it accepts OAuth 2 access tokens as `Authorization:
+/// Bearer`, and whose identity platform fills the token-request defaults.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrandOAuth {
+    /// Static API keys only.
+    Unsupported,
+    /// Microsoft Entra ID: `login.microsoftonline.com/{settings.tenant_id}`, Cognitive Services scope.
+    AzureEntra,
+    /// Databricks OAuth M2M: the workspace's `/oidc/v1/token`, `all-apis` scope.
+    Databricks,
+    /// Hugging Face OAuth apps: `huggingface.co/oauth/token`.
+    HuggingFace,
+    /// Accepts OAuth 2 bearers but brings no defaults: the operator names the token endpoint.
+    Generic,
 }
 
 /// Which batch dialect a brand's upstream speaks. The OpenAI-wire family is *not* uniform here: most
@@ -307,6 +325,10 @@ pub struct Brand {
     /// the shared mapping. Used where the vendor's accepted set differs and the shared spelling is
     /// either rejected or loses the top rung (DeepSeek: [`deepseek_effort`]; Z.AI: [`zai_effort`]).
     pub reasoning_effort_ladder: Option<fn(Thinking) -> &'static str>,
+    /// Whether this brand's upstream accepts OAuth 2 access tokens in place of its API key, and which
+    /// identity platform supplies the token-request defaults. [`BrandOAuth::Unsupported`] (the
+    /// default) refuses a `[providers.oauth]` block for the brand.
+    pub oauth: BrandOAuth,
 }
 
 impl Brand {
@@ -338,6 +360,7 @@ impl Brand {
             responses_flavor: ResponsesFlavor::OpenAi,
             reasoning_replay: ReasoningReplay::Drop,
             reasoning_effort_ladder: None,
+            oauth: BrandOAuth::Unsupported,
         };
         let bc = |name, default_endpoint, auth| Brand {
             name,
@@ -364,6 +387,7 @@ impl Brand {
             responses_flavor: ResponsesFlavor::OpenAi,
             reasoning_replay: ReasoningReplay::Drop,
             reasoning_effort_ladder: None,
+            oauth: BrandOAuth::Unsupported,
         };
         Some(match kind {
             // OpenAI has a native Realtime WebSocket upstream, and its primary chat surface is now the
@@ -435,6 +459,9 @@ impl Brand {
             // suffixes in the model id (`:fastest`, `:cheapest`, or an explicit backend).
             "huggingface" | "hugging-face" | "hf" => Brand {
                 models_api: true,
+                // Hugging Face OAuth access tokens (an OAuth app granted the `inference-api` scope)
+                // authenticate the router like a user access token does.
+                oauth: BrandOAuth::HuggingFace,
                 ..b(
                     "huggingface",
                     "https://router.huggingface.co/v1",
@@ -464,7 +491,12 @@ impl Brand {
             // A Databricks workspace is tenant-specific. The configured endpoint is its OpenAI client
             // base (currently `https://<workspace>/ai-gateway/mlflow/v1`), immediately preceding
             // `/chat/completions`.
-            "databricks" | "databricks-model-serving" => b("databricks", "", AuthStyle::Bearer),
+            // Besides personal access tokens it takes OAuth M2M tokens from the workspace's own
+            // `/oidc/v1/token` endpoint (service principal + `all-apis` scope).
+            "databricks" | "databricks-model-serving" => Brand {
+                oauth: BrandOAuth::Databricks,
+                ..b("databricks", "", AuthStyle::Bearer)
+            },
             // NIM 2.x exposes the vLLM OpenAI-compatible surface. Local deployments conventionally
             // listen on :8000; an endpoint override addresses remote or differently bound instances.
             "nvidia-nim" | "nim" => Brand {
@@ -557,6 +589,9 @@ impl Brand {
                 realtime_native: true,
                 chat_api: ChatApi::Responses,
                 responses_flavor: ResponsesFlavor::Llmleaf,
+                // A node running `[oauth]` validates JWT bearers from its identity provider, so a
+                // client-credentials token from that IdP authenticates this hop.
+                oauth: BrandOAuth::Generic,
                 ..bc("llmleaf", "http://localhost:8080/v1", AuthStyle::Bearer)
             },
             // Perplexity retired its Sonar Chat Completions models on 2026-09-27; the successor is
@@ -700,6 +735,9 @@ impl Brand {
                 responses_flavor: ResponsesFlavor::OpenAi,
                 reasoning_replay: ReasoningReplay::Drop,
                 reasoning_effort_ladder: None,
+                // Microsoft Entra ID tokens (scope `https://cognitiveservices.azure.com/.default`) work
+                // in place of the `api-key` header and are the keyless way Azure recommends.
+                oauth: BrandOAuth::AzureEntra,
             },
             _ => return None,
         })
@@ -764,6 +802,15 @@ impl Brand {
             "azure",
         ]
     }
+}
+
+/// The `scheme://host[:port]` origin of an absolute URL, or `None` when `url` has no scheme.
+fn url_origin(url: &str) -> Option<&str> {
+    let after_scheme = url.find("://")? + 3;
+    let end = url[after_scheme..]
+        .find(['/', '?', '#'])
+        .map_or(url.len(), |i| after_scheme + i);
+    (end > after_scheme).then(|| &url[..end])
 }
 
 /// A ready-to-use OpenAI-compatible provider for one [`Brand`].
@@ -1046,7 +1093,14 @@ impl OpenAiCompatProvider {
     /// Apply the brand's auth header and the brand-agnostic passthrough headers (org id, OpenRouter
     /// attribution). Shared by every modality so they authenticate identically.
     fn apply_auth(&self, mut req: HttpRequest, cx: &ProviderCx) -> HttpRequest {
-        req = match self.brand.auth {
+        // An OAuth 2 access token is always a bearer, even for brands whose static key rides a
+        // bespoke header (Azure's `api-key`).
+        let style = if cx.uses_oauth() {
+            AuthStyle::Bearer
+        } else {
+            self.brand.auth
+        };
+        req = match style {
             AuthStyle::Bearer => match &cx.credential {
                 Some(c) => req.bearer(c),
                 None => req,
@@ -1565,6 +1619,38 @@ fn base_resp_error(value: &Value) -> Option<ModelError> {
 impl Provider for OpenAiCompatProvider {
     fn name(&self) -> &str {
         self.brand.name
+    }
+
+    fn oauth_defaults(&self, cx: &ProviderCx) -> Option<OAuthDefaults> {
+        match self.brand.oauth {
+            BrandOAuth::Unsupported => None,
+            BrandOAuth::Generic => Some(OAuthDefaults::default()),
+            BrandOAuth::AzureEntra => Some(OAuthDefaults {
+                token_url: cx
+                    .setting_str("tenant_id")
+                    .filter(|t| !t.is_empty())
+                    .map(|tenant| {
+                        format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token")
+                    }),
+                scope: Some("https://cognitiveservices.azure.com/.default".into()),
+                client_auth: Some(OAuthClientAuth::Post),
+            }),
+            BrandOAuth::Databricks => Some(OAuthDefaults {
+                // The workspace issues its own tokens: `https://<workspace>/oidc/v1/token`.
+                token_url: cx
+                    .endpoint
+                    .as_deref()
+                    .and_then(url_origin)
+                    .map(|origin| format!("{origin}/oidc/v1/token")),
+                scope: Some("all-apis".into()),
+                client_auth: Some(OAuthClientAuth::Basic),
+            }),
+            BrandOAuth::HuggingFace => Some(OAuthDefaults {
+                token_url: Some("https://huggingface.co/oauth/token".into()),
+                scope: None,
+                client_auth: None,
+            }),
+        }
     }
 
     async fn chat(&self, req: ChatRequest, cx: &ProviderCx) -> Result<ResponseStream, ModelError> {

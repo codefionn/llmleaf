@@ -25,7 +25,9 @@ use llmleaf_model::{
     StreamChunk, TranscriptionRequest, TranscriptionResponse, VoiceInfo,
 };
 use llmleaf_pricing::Pricing;
-use llmleaf_provider::{Provider, ProviderCx, ProviderFactory, ProviderRegistry, RealtimeParams};
+use llmleaf_provider::{
+    OAuthClientConfig, Provider, ProviderCx, ProviderFactory, ProviderRegistry, RealtimeParams,
+};
 use serde_json::Value;
 use std::time::Instant;
 use thiserror::Error;
@@ -140,6 +142,10 @@ pub struct Topology {
     router: Router,
     /// Merged per-instance configs (base + dynamic), what [`Topology::build_cx`] reads.
     providers: HashMap<String, ProviderConfig>,
+    /// Resolved upstream OAuth 2 client settings per instance that has a `[providers.oauth]` block.
+    /// Resolved once per snapshot so the hot path hands the provider an `Arc` bump, not a fresh
+    /// struct of cloned strings.
+    oauth: HashMap<String, Arc<OAuthClientConfig>>,
     /// Node-local rate limiter (per-provider + per-model flow control). Shared into instrumented streams
     /// behind an `Arc` so the tokens/min debit can fire as usage is observed (principles 1, 8, 9).
     rate: Arc<RateLimiter>,
@@ -165,8 +171,24 @@ impl Topology {
                 .and_then(|s| s.resolve()),
             endpoint: cfg.and_then(|c| c.endpoint.clone()),
             settings: cfg.map(|c| c.settings.clone()).unwrap_or_default(),
+            oauth: self.oauth.get(name).cloned(),
         }
     }
+}
+
+/// Resolve the `[providers.oauth]` blocks of `providers` into the per-instance map a [`Topology`]
+/// hands out through `ProviderCx`.
+fn resolve_oauth<'a>(
+    providers: impl IntoIterator<Item = &'a ProviderConfig>,
+) -> HashMap<String, Arc<OAuthClientConfig>> {
+    providers
+        .into_iter()
+        .filter_map(|p| {
+            p.oauth
+                .as_ref()
+                .map(|o| (p.name.clone(), Arc::new(o.resolve())))
+        })
+        .collect()
 }
 
 /// What one [`Engine::install_topology`] reconciliation did, for the control-plane refresher to log.
@@ -242,6 +264,7 @@ impl Engine {
             registry: (*registry).clone(),
             router: Router::new(&config.routes, &config.providers),
             providers,
+            oauth: resolve_oauth(&config.providers),
             rate: Arc::new(RateLimiter::new(&config.providers)),
             dynamic_providers: HashMap::new(),
             dynamic_routes: HashMap::new(),
@@ -345,16 +368,37 @@ impl Engine {
                 ));
                 continue;
             }
+            if let Some(oauth) = &p.oauth {
+                if let Err(e) = oauth.validate() {
+                    diff.skipped.push(format!(
+                        "provider '{}' has an invalid oauth block ({e}); skipped",
+                        p.name
+                    ));
+                    continue;
+                }
+            }
+            // An instance is reusable only while its kind and its OAuth wrapping hold: adding or
+            // removing `oauth` swaps the plain instance for the token-minting wrapper or back.
             let reused = match prev.dynamic_providers.get(&p.name) {
-                Some(old) if old.kind == p.kind => prev.dynamic_instances.get(&p.name).cloned(),
+                Some(old) if old.kind == p.kind && old.oauth.is_some() == p.oauth.is_some() => {
+                    prev.dynamic_instances.get(&p.name).cloned()
+                }
                 _ => None,
             };
-            let Some(instance) = reused.or_else(|| factory.build(&p.kind)) else {
-                diff.skipped.push(format!(
-                    "provider '{}' has unknown kind '{}'; skipped",
-                    p.name, p.kind
-                ));
-                continue;
+            let built = match reused {
+                Some(instance) => Ok(instance),
+                None if p.oauth.is_some() => factory.build_oauth(&p.kind),
+                None => factory
+                    .build(&p.kind)
+                    .ok_or_else(|| format!("unknown kind '{}'", p.kind)),
+            };
+            let instance = match built {
+                Ok(instance) => instance,
+                Err(reason) => {
+                    diff.skipped
+                        .push(format!("provider '{}': {reason}; skipped", p.name));
+                    continue;
+                }
             };
             dyn_instances.insert(p.name.clone(), instance);
             dyn_providers.insert(p.name.clone(), p);
@@ -459,6 +503,7 @@ impl Engine {
         let next = Topology {
             registry,
             router: Router::new(&merged_routes, &merged_providers),
+            oauth: resolve_oauth(&merged_providers),
             providers: providers_map,
             rate,
             dynamic_providers: dyn_providers,
@@ -1518,6 +1563,7 @@ mod tests {
                     settings: Default::default(),
                     limits: None,
                     model_limits: Default::default(),
+                    oauth: None,
                 })
                 .collect(),
             routes: vec![RouteConfig {
@@ -1685,6 +1731,7 @@ mod tests {
                     settings: Default::default(),
                     limits: limits.clone(),
                     model_limits: Default::default(),
+                    oauth: None,
                 })
                 .collect(),
             routes: vec![RouteConfig {
@@ -1801,7 +1848,118 @@ mod tests {
             settings: Default::default(),
             limits: None,
             model_limits: Default::default(),
+            oauth: None,
         }
+    }
+
+    /// Records the OAuth settings each call's `ProviderCx` carried, then serves like [`FlakyProvider`].
+    struct OAuthProbe {
+        seen: std::sync::Mutex<Vec<Option<Arc<OAuthClientConfig>>>>,
+        inner: FlakyProvider,
+    }
+
+    #[async_trait]
+    impl Provider for OAuthProbe {
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+
+        async fn chat(
+            &self,
+            req: ChatRequest,
+            cx: &ProviderCx,
+        ) -> Result<ResponseStream, ModelError> {
+            self.seen.lock().unwrap().push(cx.oauth.clone());
+            self.inner.chat(req, cx).await
+        }
+    }
+
+    /// A factory whose `build_oauth` hands out one shared [`OAuthProbe`] (counting the calls).
+    struct OAuthFactory {
+        probe: Arc<OAuthProbe>,
+        oauth_built: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ProviderFactory for OAuthFactory {
+        fn build(&self, _kind: &str) -> Option<Arc<dyn Provider>> {
+            None
+        }
+
+        fn build_oauth(&self, kind: &str) -> Result<Arc<dyn Provider>, String> {
+            if kind != "test" {
+                return Err(format!("kind '{kind}' takes no OAuth"));
+            }
+            self.oauth_built.fetch_add(1, Ordering::SeqCst);
+            Ok(self.probe.clone())
+        }
+    }
+
+    fn oauth_block() -> crate::config::ProviderOAuthConfig {
+        toml::from_str(
+            r#"
+            grant = "client_credentials"
+            token_url = "https://idp.test/token"
+            client_id = "app"
+            client_secret = "shh"
+            "#,
+        )
+        .expect("oauth block parses")
+    }
+
+    // A pulled provider with `oauth` is built through `build_oauth`, and every call's ProviderCx
+    // carries the resolved OAuth settings. A factory without OAuth support, or an invalid block,
+    // skips the provider with a reason instead of sending it a static key.
+    #[tokio::test]
+    async fn install_topology_builds_oauth_providers_and_hands_them_their_settings() {
+        let engine = engine_with(&[("p", false, false)]);
+        let mut provider = dyn_provider("idp-backed", "test");
+        provider.oauth = Some(oauth_block());
+        let routes = vec![dyn_route("idp-model", "idp-backed")];
+
+        let diff =
+            engine.install_topology(vec![provider.clone()], routes.clone(), &TestFactory::new());
+        assert_eq!(diff.providers_added, 0);
+        assert!(
+            diff.skipped[0].contains("cannot use upstream OAuth 2"),
+            "{:?}",
+            diff.skipped
+        );
+
+        let mut invalid = provider.clone();
+        invalid.oauth.as_mut().unwrap().client_secret = None;
+        let factory = OAuthFactory {
+            probe: Arc::new(OAuthProbe {
+                seen: Default::default(),
+                inner: FlakyProvider {
+                    name: "idp".into(),
+                    down: AtomicBool::new(false),
+                    realtime: false,
+                },
+            }),
+            oauth_built: Default::default(),
+        };
+        let diff = engine.install_topology(vec![invalid], routes.clone(), &factory);
+        assert!(
+            diff.skipped[0].contains("client_secret"),
+            "{:?}",
+            diff.skipped
+        );
+
+        let diff = engine.install_topology(vec![provider], routes, &factory);
+        assert_eq!(diff.providers_added, 1, "{diff:?}");
+        assert_eq!(factory.oauth_built.load(Ordering::SeqCst), 1);
+
+        let stream = engine
+            .run(chat_req_for("idp-model"), "k".into(), "r1".into(), 0)
+            .await
+            .expect("the OAuth-backed provider serves");
+        collect(stream).await.expect("stream completes");
+        let seen = factory.probe.seen.lock().unwrap();
+        let oauth = seen[0]
+            .as_ref()
+            .expect("ProviderCx carries the OAuth settings");
+        assert_eq!(oauth.client_id.as_deref(), Some("app"));
+        assert_eq!(oauth.token_url.as_deref(), Some("https://idp.test/token"));
     }
 
     fn dyn_route(model: &str, provider: &str) -> RouteConfig {

@@ -2747,6 +2747,7 @@ dependencies = [
  "compio",
  "cyper",
  "futures",
+ "jsonwebtoken",
  "llmleaf-model",
  "llmleaf-provider",
  "serde_json",

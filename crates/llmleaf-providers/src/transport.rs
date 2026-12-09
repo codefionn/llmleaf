@@ -125,6 +125,12 @@ impl HttpRequest {
         self.body = HttpBody::Multipart(form);
         self
     }
+
+    /// Set an `application/x-www-form-urlencoded` body (OAuth 2 token requests).
+    pub fn form(mut self, pairs: Vec<(String, String)>) -> Self {
+        self.body = HttpBody::Form(FormFields(pairs));
+        self
+    }
 }
 
 /// The request body.
@@ -133,6 +139,21 @@ pub enum HttpBody {
     Empty,
     Json(Value),
     Multipart(MultipartForm),
+    /// URL-encoded form fields. Only the OAuth 2 token request uses it, and its values are client
+    /// secrets and refresh tokens, so `Debug` prints the field names alone.
+    Form(FormFields),
+}
+
+/// URL-encoded form fields whose `Debug` shows names only (the values are often secrets).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct FormFields(pub Vec<(String, String)>);
+
+impl std::fmt::Debug for FormFields {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list()
+            .entries(self.0.iter().map(|(k, _)| k))
+            .finish()
+    }
 }
 
 /// A transport-neutral multipart form (the production implementation converts it to `cyper::multipart::Form`).
@@ -348,6 +369,9 @@ impl HttpTransport for ReqwestTransport {
                 .map_err(|e| ModelError::Unavailable(e.to_string()))?,
             HttpBody::Multipart(form) => builder
                 .multipart(to_reqwest_form(form))
+                .map_err(|e| ModelError::Unavailable(e.to_string()))?,
+            HttpBody::Form(ref fields) => builder
+                .form(&fields.0)
                 .map_err(|e| ModelError::Unavailable(e.to_string()))?,
         };
 

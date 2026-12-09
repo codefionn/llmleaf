@@ -351,6 +351,7 @@ mod tests {
             settings: Default::default(),
             limits: global,
             model_limits: Default::default(),
+            oauth: None,
         }
     }
 
