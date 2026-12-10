@@ -128,6 +128,7 @@ impl BridgeSession {
                 .clone()
                 .or_else(|| self.tool_choice.clone()),
             thinking: None,
+            previous_response: None,
             extra: self.extra.clone(),
         }
     }
@@ -339,6 +340,15 @@ async fn handle_frame(
 
     match parse_client_event(value) {
         ClientEvent::SessionUpdate(patch) => {
+            // The handshake authorized `session.model` for this key; a different model would run
+            // turns the key's allow-list never saw. Refuse the whole update (nothing is applied).
+            if patch.model.as_deref().is_some_and(|m| m != session.model) {
+                let refused = super::wire::model_change_refused(&session.model);
+                if send(socket, &refused).await.is_err() {
+                    return ControlFlow::Break(());
+                }
+                return ControlFlow::Continue(());
+            }
             session.apply(patch);
             if send(socket, &session.session_frame("session.updated"))
                 .await

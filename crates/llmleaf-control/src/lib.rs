@@ -25,8 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use llmleaf_core::{
-    ControlConfig, Engine, EventBus, InterceptPhase, Interceptor, KeyStore, ProviderFactory,
-    ResolvedAuth,
+    ControlConfig, Engine, EventBus, Interceptor, KeyStore, ProviderFactory, ResolvedAuth,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -60,12 +59,6 @@ pub fn build_interceptor(cfg: &ControlConfig) -> Option<Arc<dyn Interceptor>> {
     if hook.phases.is_empty() {
         tracing::info!("[control.intercept] configured but no `phases` set; interceptor disabled");
         return None;
-    }
-    if hook.phases.contains(&InterceptPhase::Response) {
-        tracing::warn!(
-            "[control.intercept] response-phase screening is not yet wired into the engine; \
-             only request-phase will fire"
-        );
     }
     let auth = cfg.resolve_auth(hook.auth.as_deref(), hook.credential.as_ref());
     Some(Arc::new(HttpInterceptor::new(

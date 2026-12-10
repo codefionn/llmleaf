@@ -236,6 +236,18 @@ fn unsupported(provider: &str, capability: &str) -> ModelError {
     ))
 }
 
+/// Refuse a chat request that continues a stored response ([`ChatRequest::previous_response`]) on a
+/// provider that cannot carry it upstream. Answering without the stored context would silently lose
+/// the conversation (principle 7), so the request is declared [`ModelError::Unsupported`]: routing
+/// falls past this provider without a health penalty. Every provider that cannot honor the field
+/// calls this before building a request body.
+pub fn refuse_previous_response(provider: &str, req: &ChatRequest) -> Result<(), ModelError> {
+    match req.previous_response {
+        Some(_) => Err(unsupported(provider, "continuing a stored response")),
+        None => Ok(()),
+    }
+}
+
 /// Per-call context handed to a provider. Carries resolved credentials and instance settings drawn
 /// from config — the provider never reads global config or the core's state itself.
 #[derive(Debug, Clone, Default)]

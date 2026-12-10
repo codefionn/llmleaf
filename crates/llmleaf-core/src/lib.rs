@@ -42,7 +42,7 @@ pub use engine::{Engine, EngineError, InterceptOutcome, Interceptor, Topology, T
 // Re-exported so the control crate (which depends only on the core) can hand the binary's factory to
 // [`Engine::install_topology`] without growing a dependency on the extension crate.
 pub use events::{Envelope, Event, EventBus};
-pub use keys::{AuthError, IdentityInput, KeyStore, KeyView, ModelScope, Verdict};
+pub use keys::{pattern_matches, AuthError, IdentityInput, KeyStore, KeyView, ModelScope, Verdict};
 pub use llmleaf_provider::ProviderFactory;
 #[cfg(feature = "oauth")]
 pub use oauth::{OAuthVerifier, TokenIntrospector};

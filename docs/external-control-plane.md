@@ -514,7 +514,10 @@ The response body is ignored. A conventional response is:
 ## 5. Synchronous interception
 
 Interception is the only control call on the request hot path. It is gated locally by configured
-phases, key display IDs, and logical models before llmleaf serializes or sends anything.
+phases, key display IDs, and logical models before llmleaf serializes or sends anything. `keys` and
+`models` entries are exact ids or `*` wildcard patterns, matched with the same rule as
+`allowed_models`, so a hook can cover exactly what an allow-list grants (for example
+`models = ["gem/gemini-2.5-*"]`, or `keys = ["oauth:*"]` for every JWT consumer).
 
 Request:
 
@@ -597,8 +600,12 @@ The controller:
   consumer request.
 - **MUST** treat payloads as sensitive.
 
-In llmleaf 0.1.x, only `phase = "request"` is wired into the engine. Configuring `"response"` logs a
-warning but produces no response-phase calls. Batch creation is not currently intercepted.
+Only `phase = "request"` is wired into the engine; a config that lists `"response"` is rejected at
+load so nobody believes responses are screened when they are not. Every request-phase surface is
+screened: chat (all dialects), embeddings, rerank, decisions, speech, transcription, each line of a
+`POST /v1/batches` submission, and each turn of a realtime session. A realtime session whose key and
+model the hook covers always runs on the chat bridge, because the native realtime proxy forwards
+client frames verbatim and could not screen them.
 
 ```mermaid
 sequenceDiagram

@@ -110,6 +110,7 @@ pub fn parse_messages_request(value: Value) -> Result<ChatRequest, ModelError> {
         tools,
         tool_choice,
         thinking: None,
+        previous_response: None,
         extra,
     })
 }

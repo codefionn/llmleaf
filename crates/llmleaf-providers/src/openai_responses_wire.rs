@@ -89,6 +89,12 @@ impl ResponsesFlavor {
     fn sends_stateless_defaults(self) -> bool {
         self != Self::Llmleaf
     }
+
+    /// Whether the dialect can continue a stored response (`previous_response_id`). Groq documents
+    /// it as unsupported (along with `store: true`); the others keep response state upstream.
+    pub fn continues_stored_responses(self) -> bool {
+        self != Self::Groq
+    }
 }
 
 /// Canonical request → OpenAI **Responses** wire JSON. Dialect-specific `extra` fields ride back out
@@ -173,12 +179,22 @@ pub fn request_to_openai_responses(
         );
     }
     obj.insert("stream".into(), json!(stream));
+    // A continued response is the canonical `previous_response` (the core has already bound it to the
+    // calling key and swapped in the upstream id).
+    if let Some(id) = &req.previous_response {
+        obj.insert("previous_response_id".into(), json!(id));
+    }
 
     // Pass through anything the consumer sent that we don't model (principle 7). Canonical fields were
     // inserted first, so `or_insert_with` lets a modeled key win over an `extra` collision — same rule
     // as `request_to_openai`.
     for (k, v) in &req.extra {
         obj.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+    // One cap only: with the canonical cap set as `max_output_tokens`, a chat-wire alias from `extra`
+    // would hand upstream a second, different cap.
+    if req.max_tokens.is_some() {
+        crate::openai_wire::strip_cap_aliases(&mut obj, "max_output_tokens");
     }
 
     // Statelessness defaults — the ONE place the consumer must be able to override a value we set, so
@@ -413,9 +429,7 @@ fn is_chat_only_extra(key: &str, value: &Value) -> bool {
 /// Whether this request depends on Responses-only conversation state and therefore must never be
 /// downgraded to Chat Completions.
 pub fn requires_responses(req: &ChatRequest) -> bool {
-    req.extra
-        .get("previous_response_id")
-        .is_some_and(|value| !value.is_null())
+    req.previous_response.is_some()
         || req.extra.contains_key("context_management")
         || req.extra.get("store").and_then(Value::as_bool) == Some(true)
         || req.messages.iter().any(|message| {
@@ -1121,6 +1135,7 @@ mod tests {
             tools: vec![],
             tool_choice: None,
             thinking: None,
+            previous_response: None,
             extra: Default::default(),
         }
     }
@@ -1247,10 +1262,10 @@ mod tests {
     #[test]
     fn stateful_and_encrypted_continuations_require_responses() {
         let mut req = user_req("next");
-        req.extra
-            .insert("previous_response_id".into(), json!("resp_previous"));
+        req.previous_response = Some("resp_previous".into());
         assert!(requires_responses(&req));
 
+        req.previous_response = None;
         req.extra.clear();
         req.extra.insert("store".into(), json!(true));
         assert!(requires_responses(&req));
@@ -1561,10 +1576,10 @@ mod tests {
         req.extra = serde_json::from_value(json!({
             "prompt_cache_key": "abc",
             "store": true,
-            "previous_response_id": "resp_previous",
             "include": ["reasoning.encrypted_content", "message.output_text.logprobs"]
         }))
         .unwrap();
+        req.previous_response = Some("resp_previous".into());
         let wire = request_to_openai_responses(&req, true, ResponsesFlavor::OpenAi);
         // Unmodeled field rides through verbatim (principle 7).
         assert_eq!(wire["prompt_cache_key"], "abc");
@@ -1578,6 +1593,30 @@ mod tests {
                 "message.output_text.logprobs"
             ])
         );
+    }
+
+    #[test]
+    fn previous_response_id_comes_from_the_canonical_field() {
+        let mut req = user_req("next");
+        assert!(
+            request_to_openai_responses(&req, false, ResponsesFlavor::OpenAi)
+                .get("previous_response_id")
+                .is_none()
+        );
+        // The canonical field wins over a stray `extra` key (providers refuse that key before they
+        // build a body; the mapper still never lets it override).
+        req.previous_response = Some("resp_bound".into());
+        req.extra
+            .insert("previous_response_id".into(), json!("resp_raw"));
+        for flavor in [
+            ResponsesFlavor::OpenAi,
+            ResponsesFlavor::OpenRouter,
+            ResponsesFlavor::Llmleaf,
+        ] {
+            let wire = request_to_openai_responses(&req, false, flavor);
+            assert_eq!(wire["previous_response_id"], "resp_bound");
+        }
+        assert!(!ResponsesFlavor::Groq.continues_stored_responses());
     }
 
     #[test]
@@ -1974,5 +2013,24 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn the_canonical_cap_is_the_only_cap_on_the_responses_wire() {
+        let mut req = user_req("hi"); // canonical max_tokens = 64
+        req.extra.insert("max_tokens".into(), json!(100_000));
+        let wire = request_to_openai_responses(&req, false, ResponsesFlavor::OpenAi);
+        assert_eq!(wire["max_output_tokens"], 64);
+        assert!(wire.get("max_tokens").is_none());
+        assert!(wire.get("max_completion_tokens").is_none());
+
+        // The chat-completions downgrade (`max_completion_tokens` is chat-only) sends one cap too.
+        req.extra.clear();
+        req.extra
+            .insert("max_completion_tokens".into(), json!(100_000));
+        assert!(needs_chat_completions(&req));
+        let chat = crate::openai_wire::request_to_openai(&req, "max_tokens", false);
+        assert_eq!(chat["max_tokens"], 64);
+        assert!(chat.get("max_completion_tokens").is_none());
     }
 }

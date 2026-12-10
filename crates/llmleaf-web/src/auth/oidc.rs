@@ -3,7 +3,7 @@
 //!
 //! Flow: discover endpoints → redirect to the IdP with `state`/`nonce`/PKCE → on callback, exchange the
 //! code for an `id_token` → verify its signature against the issuer JWKS and its `iss`/`aud`/`exp`/
-//! `nonce` → the `sub` (or `email`) becomes the operator identity. The PKCE verifier + nonce live in the
+//! `nonce` → the operator identity is the `email` when the IdP marks it `email_verified`, else the `sub`. The PKCE verifier + nonce live in the
 //! `oidc_flows` table between the two legs (single-use).
 
 use base64::Engine;
@@ -32,8 +32,40 @@ struct IdClaims {
     sub: String,
     #[serde(default)]
     email: Option<String>,
+    /// OIDC says boolean, but some IdPs send the string `"true"`; parsed leniently in
+    /// [`IdClaims::verified_email`]. Anything else (absent, `false`, junk) means unverified.
+    #[serde(default)]
+    email_verified: Option<serde_json::Value>,
     #[serde(default)]
     nonce: Option<String>,
+}
+
+impl IdClaims {
+    /// The `email` claim, but only when the IdP asserts it is verified. An unverified email is just a
+    /// string the user typed at the IdP: trusting it would let anyone register an operator's address
+    /// and log in as them.
+    fn verified_email(&self) -> Option<&str> {
+        let verified = match &self.email_verified {
+            Some(serde_json::Value::Bool(b)) => *b,
+            Some(serde_json::Value::String(s)) => s == "true",
+            _ => false,
+        };
+        self.email.as_deref().filter(|_| verified)
+    }
+}
+
+/// Choose the operator identity (verified email, else `sub`) and apply the optional allow-list, which
+/// matches that chosen subject or the `sub` (never an unverified email).
+fn authorize_subject(claims: &IdClaims, allowed_subjects: &[String]) -> Result<String, String> {
+    let subject = claims.verified_email().unwrap_or(&claims.sub);
+    if !allowed_subjects.is_empty()
+        && !allowed_subjects
+            .iter()
+            .any(|s| s == subject || *s == claims.sub)
+    {
+        return Err(format!("subject '{subject}' is not permitted"));
+    }
+    Ok(subject.to_string())
 }
 
 fn b64url(bytes: &[u8]) -> String {
@@ -182,15 +214,7 @@ pub async fn complete_login(
         _ => return Err("id_token nonce mismatch".into()),
     }
 
-    let subject = claims.email.clone().unwrap_or_else(|| claims.sub.clone());
-    if !oidc.allowed_subjects.is_empty()
-        && !oidc
-            .allowed_subjects
-            .iter()
-            .any(|s| s == &subject || s == &claims.sub)
-    {
-        return Err(format!("subject '{subject}' is not permitted"));
-    }
+    let subject = authorize_subject(&claims, &oidc.allowed_subjects)?;
     Ok((subject, redirect_to))
 }
 
@@ -246,4 +270,64 @@ async fn verify_id_token(
     let data = decode::<IdClaims>(id_token, &key, &validation)
         .map_err(|e| format!("id_token verification failed: {e}"))?;
     Ok(data.claims)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn claims(json: serde_json::Value) -> IdClaims {
+        serde_json::from_value(json).unwrap()
+    }
+
+    fn allow(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn unverified_email_cannot_impersonate_an_operator() {
+        let ops = allow(&["admin@corp.example"]);
+        for verified in [
+            serde_json::json!(null),
+            serde_json::json!(false),
+            serde_json::json!("false"),
+            serde_json::json!(1),
+        ] {
+            let c = claims(serde_json::json!({
+                "sub": "attacker-123", "email": "admin@corp.example", "email_verified": verified,
+            }));
+            assert!(authorize_subject(&c, &ops).is_err(), "verified={verified}");
+            // With no allow-list the session subject is the sub, not the claimed address.
+            assert_eq!(authorize_subject(&c, &[]).unwrap(), "attacker-123");
+        }
+        // Missing email_verified entirely is unverified too.
+        let c = claims(serde_json::json!({ "sub": "attacker-123", "email": "admin@corp.example" }));
+        assert!(authorize_subject(&c, &ops).is_err());
+    }
+
+    #[test]
+    fn verified_email_is_the_subject() {
+        let ops = allow(&["admin@corp.example"]);
+        for verified in [serde_json::json!(true), serde_json::json!("true")] {
+            let c = claims(serde_json::json!({
+                "sub": "u-1", "email": "admin@corp.example", "email_verified": verified,
+            }));
+            assert_eq!(authorize_subject(&c, &ops).unwrap(), "admin@corp.example");
+        }
+    }
+
+    #[test]
+    fn sub_still_matches_the_allow_list() {
+        let c = claims(serde_json::json!({ "sub": "u-1", "email": "x@y.example" }));
+        assert_eq!(authorize_subject(&c, &allow(&["u-1"])).unwrap(), "u-1");
+        let c = claims(serde_json::json!({
+            "sub": "u-1", "email": "x@y.example", "email_verified": true,
+        }));
+        // Listed by sub, identified by verified email.
+        assert_eq!(
+            authorize_subject(&c, &allow(&["u-1"])).unwrap(),
+            "x@y.example"
+        );
+        assert!(authorize_subject(&c, &allow(&["someone-else"])).is_err());
+    }
 }

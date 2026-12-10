@@ -24,7 +24,9 @@ use llmleaf_model::{
     ModelInfo, RerankRequest, RerankResponse, ResponseStream, SpeechRequest, TranscriptionRequest,
     TranscriptionResponse, VoiceInfo,
 };
-use llmleaf_provider::{OAuthDefaults, Provider, ProviderCx, RealtimeParams, RealtimePeer};
+use llmleaf_provider::{
+    refuse_previous_response, OAuthDefaults, Provider, ProviderCx, RealtimeParams, RealtimePeer,
+};
 use serde_json::{json, Value};
 
 use std::sync::Arc;
@@ -33,8 +35,8 @@ use crate::batch::jsonl_result_stream;
 use crate::compat::{batch_value_to_handle, openai_batch_result_line, Brand, OpenAiCompatProvider};
 use crate::decisions::{decisions_request_to_wire, decisions_response_from_wire};
 use crate::http::{post_json, send_checked};
-use crate::openai_wire::request_to_openai;
-use crate::transport::{HttpRequest, HttpTransport, Transports};
+use crate::openai_wire::{refuse_shared_state_fields, request_to_openai};
+use crate::transport::{path_segment, percent_encode, HttpRequest, HttpTransport, Transports};
 
 pub struct LlmleafProvider {
     compat: OpenAiCompatProvider,
@@ -68,12 +70,19 @@ impl LlmleafProvider {
         }
     }
 
-    fn batch_url(&self, cx: &ProviderCx, upstream_id: &str, suffix: &str) -> String {
-        format!(
+    /// `{base}/batches/{id}{suffix}`. The id is consumer-supplied, so it must stay one path segment
+    /// (see [`path_segment`]).
+    fn batch_url(
+        &self,
+        cx: &ProviderCx,
+        upstream_id: &str,
+        suffix: &str,
+    ) -> Result<String, ModelError> {
+        Ok(format!(
             "{}/batches/{}{suffix}",
             self.base(cx),
-            encode_component(upstream_id)
-        )
+            path_segment("batch id", upstream_id)?
+        ))
     }
 }
 
@@ -132,7 +141,7 @@ impl Provider for LlmleafProvider {
         let url = format!(
             "{}/audio/voices?model={}",
             self.base(cx),
-            encode_component(model)
+            percent_encode(model)
         );
         let mut value = post_json(&*self.http, self.authed(HttpRequest::get(url), cx))
             .await
@@ -172,6 +181,11 @@ impl Provider for LlmleafProvider {
         req: BatchSpec,
         cx: &ProviderCx,
     ) -> Result<BatchHandle, ModelError> {
+        // A chat-completions body cannot continue a stored response.
+        for item in &req.items {
+            refuse_shared_state_fields(&item.request.extra)?;
+            refuse_previous_response(self.name(), &item.request)?;
+        }
         let requests: Vec<Value> = req
             .items
             .iter()
@@ -196,7 +210,7 @@ impl Provider for LlmleafProvider {
         upstream_id: &str,
         cx: &ProviderCx,
     ) -> Result<BatchHandle, ModelError> {
-        let url = self.batch_url(cx, upstream_id, "");
+        let url = self.batch_url(cx, upstream_id, "")?;
         let value = post_json(&*self.http, self.authed(HttpRequest::get(url), cx))
             .await
             .map_err(reclassify)?;
@@ -208,7 +222,7 @@ impl Provider for LlmleafProvider {
         upstream_id: &str,
         cx: &ProviderCx,
     ) -> Result<BatchResultStream, ModelError> {
-        let url = self.batch_url(cx, upstream_id, "/results");
+        let url = self.batch_url(cx, upstream_id, "/results")?;
         let resp = send_checked(&*self.http, self.authed(HttpRequest::get(url), cx))
             .await
             .map_err(reclassify)?;
@@ -220,7 +234,7 @@ impl Provider for LlmleafProvider {
         upstream_id: &str,
         cx: &ProviderCx,
     ) -> Result<BatchHandle, ModelError> {
-        let url = self.batch_url(cx, upstream_id, "/cancel");
+        let url = self.batch_url(cx, upstream_id, "/cancel")?;
         let value = post_json(&*self.http, self.authed(HttpRequest::post(url), cx))
             .await
             .map_err(reclassify)?;
@@ -331,21 +345,6 @@ fn llmleaf_batch_result_line(value: Value) -> Option<BatchResult> {
     Some(BatchResult { custom_id, outcome })
 }
 
-/// Percent-encode a path segment or query value. Model ids carry `/` and `:`, batch ids are opaque.
-/// Percent-encode one path/query component (unreserved bytes pass through). `pub(crate)` so sibling
-/// modules (e.g. the realtime WS URL builder) can embed dynamic values safely.
-pub(crate) fn encode_component(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -399,6 +398,7 @@ mod tests {
             tools: vec![],
             tool_choice: None,
             thinking: None,
+            previous_response: None,
             extra: Map::new(),
         }
     }
@@ -587,6 +587,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn batch_create_refuses_shared_state_and_continuations() {
+        let http = FakeHttpTransport::new(|req| panic!("nothing may be sent, saw {}", req.url));
+        let provider = LlmleafProvider::new(&transports(http));
+        let batch = |request: ChatRequest| BatchSpec {
+            items: vec![BatchItem {
+                custom_id: "a".into(),
+                request,
+            }],
+        };
+        let mut req = chat_request(vec![Message::text(Role::User, "hi")]);
+        req.extra.insert("models".into(), json!(["x", "y"]));
+        assert!(matches!(
+            provider.batch_create(batch(req), &cx()).await,
+            Err(ModelError::InvalidRequest(_))
+        ));
+        let mut req = chat_request(vec![Message::text(Role::User, "hi")]);
+        req.previous_response = Some("resp_up".into());
+        assert!(matches!(
+            provider.batch_create(batch(req), &cx()).await,
+            Err(ModelError::Unsupported(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn batch_create_sends_inline_requests() {
         let http = FakeHttpTransport::new(|req| {
             assert_eq!(req.method, Method::Post);
@@ -643,6 +667,28 @@ mod tests {
         assert_eq!(retrieved.status, BatchStatus::Canceled);
         let canceled = provider.batch_cancel("a+b=", &cx()).await.unwrap();
         assert_eq!(canceled.id, "a+b=");
+    }
+
+    #[tokio::test]
+    async fn forged_batch_id_cannot_leave_the_batches_collection() {
+        let http = FakeHttpTransport::new(|req| {
+            assert_eq!(
+                req.url,
+                "http://upstream:9000/v1/batches/..%2Fadmin%3Fx%3D1%23"
+            );
+            Ok(FakeResponse::ok_json(
+                &json!({ "id": "x", "status": "in_progress" }),
+            ))
+        });
+        let provider = LlmleafProvider::new(&transports(http));
+        provider
+            .batch_retrieve("../admin?x=1#", &cx())
+            .await
+            .unwrap();
+        for bad in ["..", ".", "", "a\x1f"] {
+            let err = provider.batch_retrieve(bad, &cx()).await.unwrap_err();
+            assert!(matches!(err, ModelError::InvalidRequest(_)), "{bad:?}");
+        }
     }
 
     #[tokio::test]

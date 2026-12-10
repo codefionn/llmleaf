@@ -69,6 +69,7 @@ mod tests {
             tools: vec![],
             tool_choice: None,
             thinking: None,
+            previous_response: None,
             extra: Map::new(),
         }
     }

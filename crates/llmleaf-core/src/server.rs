@@ -28,7 +28,7 @@ use axum::{Json, Router};
 use bytes::Bytes;
 use cyper_axum::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use futures::{Stream, StreamExt};
-use llmleaf_model::{AudioChunk, Modality, ModelInfo, ResponseStream};
+use llmleaf_model::{AudioChunk, Modality, ModelError, ModelInfo, ResponseStream};
 use llmleaf_pricing::{ModelCard, Pricing};
 use llmleaf_provider::{ProviderRegistry, RealtimePeer, RealtimeWire};
 use serde::Deserialize;
@@ -668,7 +668,15 @@ async fn handle_realtime(
     request_id: String,
     now: u64,
 ) {
-    if let Some(target) = state.engine.realtime_target(&model, &key, &request_id, now) {
+    // The native path pumps client frames straight to the upstream, so request-phase screening
+    // (`[control.intercept]`) could never see them. A session the interceptor covers runs on the chat
+    // bridge instead, where every turn goes through `Engine::run` and is screened.
+    let native = if state.engine.screens_requests(&key, &model) {
+        None
+    } else {
+        state.engine.realtime_target(&model, &key, &request_id, now)
+    };
+    if let Some(target) = native {
         run_native_realtime(state, socket, target, model, key, request_id).await;
     } else {
         rt_session::run_bridge(
@@ -708,6 +716,13 @@ async fn run_native_realtime(
     let events = state.events.clone();
     let engine = state.engine.clone();
     let provider_name = target.provider_name.clone();
+    // Client frames are forwarded verbatim, so a `session.update` naming another model is the one
+    // thing that must be stopped here: the handshake authorized `model` (its upstream id is the same
+    // model under the provider's name) and nothing re-checks the key's allow-list afterwards.
+    let upstream_model = target.params.model.clone();
+    let model_change = |text: &str| {
+        rt_wire::session_update_model(text).filter(|m| *m != model && *m != upstream_model)
+    };
     events.emit(Event::RequestStarted {
         id: request_id.clone(),
         key: key.clone(),
@@ -819,6 +834,11 @@ async fn run_native_realtime(
                         // but the replay-based fallback is no longer sound (it would replay a partial
                         // conversation), so that path fails cleanly instead.
                         WsMessage::Text(t) => {
+                            if model_change(t.as_str()).is_some() {
+                                let refused = rt_wire::model_change_refused(&model);
+                                let _ = socket.send(WsMessage::Text(refused.to_string().into())).await;
+                                continue;
+                            }
                             replay_bytes += t.len();
                             let wire = RealtimeWire::Text(t.as_str().to_owned());
                             if replay_overflow || replay_bytes > MAX_REALTIME_REPLAY_BYTES {
@@ -877,6 +897,7 @@ async fn run_native_realtime(
                 &request_id,
                 &key,
                 &model,
+                &upstream_model,
             )
             .await
             {
@@ -888,7 +909,7 @@ async fn run_native_realtime(
         tokio::select! {
             maybe_wire = out_rx.recv() => match maybe_wire {
                 Some(wire) => {
-                    if !forward_native_wire(&mut socket, wire, &events, &engine, &request_id, &key, &model).await {
+                    if !forward_native_wire(&mut socket, wire, &events, &engine, &request_id, &key, &model, &upstream_model).await {
                         break;
                     }
                 }
@@ -897,6 +918,13 @@ async fn run_native_realtime(
             maybe_msg = socket.recv() => match maybe_msg {
                 Some(Ok(msg)) => {
                     let wire = match msg {
+                        WsMessage::Text(t) if model_change(t.as_str()).is_some() => {
+                            let refused = rt_wire::model_change_refused(&model);
+                            if socket.send(WsMessage::Text(refused.to_string().into())).await.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
                         WsMessage::Text(t) => RealtimeWire::Text(t.as_str().to_owned()),
                         WsMessage::Binary(b) => RealtimeWire::Binary(b),
                         WsMessage::Close(_) => break,
@@ -946,6 +974,10 @@ async fn run_native_realtime(
 
 /// Forward one provider frame to the consumer, reporting terminal usage along the way. `false`
 /// means the session should stop because either peer closed or the consumer write failed.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the session's identifiers, kept as borrowed strs"
+)]
 async fn forward_native_wire(
     socket: &mut WebSocket,
     wire: RealtimeWire,
@@ -954,6 +986,7 @@ async fn forward_native_wire(
     request_id: &str,
     key: &str,
     model: &str,
+    upstream_model: &str,
 ) -> bool {
     match wire {
         RealtimeWire::Text(t) => {
@@ -962,7 +995,7 @@ async fn forward_native_wire(
                     id: request_id.to_owned(),
                     key: key.to_owned(),
                     model: model.to_owned(),
-                    usage: engine.price(model, usage),
+                    usage: engine.price_served(upstream_model, model, usage),
                 });
             }
             socket.send(WsMessage::Text(t.into())).await.is_ok()
@@ -1297,7 +1330,16 @@ async fn list_models(
     let search = query.search.as_deref().map(str::to_ascii_lowercase);
     let admin = admin_view_authorized(&state, &headers);
     // Scope to the key's allowed models (OpenAI/OpenRouter return only accessible models; allow-list
-    // entries may be `*` wildcard patterns). `None` ⇒ unrestricted.
+    // entries may be `*` wildcard patterns). `None` ⇒ unrestricted. A JWT caller is not a roster key:
+    // its scope is its roles' grant layered with any limiter verdict for its `oauth:<claim>` id.
+    #[cfg(feature = "oauth")]
+    let allowed = match &state.oauth {
+        Some(oauth) if crate::oauth::is_jwt_shaped(&token) => state
+            .keys
+            .external_scope(&key, oauth.model_scope(&token, now)),
+        _ => state.keys.model_scope(&key),
+    };
+    #[cfg(not(feature = "oauth"))]
     let allowed = state.keys.model_scope(&key);
 
     let engine = &state.engine;
@@ -2098,8 +2140,14 @@ async fn authorize_token(
 ) -> Result<crate::keys::KeyId, AuthError> {
     #[cfg(feature = "oauth")]
     if let Some(oauth) = &state.oauth {
-        if token.split('.').count() == 3 {
-            return oauth.authorize(token, model, now).await;
+        if crate::oauth::is_jwt_shaped(token) {
+            // A JWT identity (`oauth:<claim>`) is outside the key roster, so the limiter verdict for
+            // it lives in the store's external overlay; apply it with the key store's precedence.
+            let (id, roles_permit) = oauth.authenticate(token, Some(model), now).await?;
+            state
+                .keys
+                .enforce_external(&id, Some(model), roles_permit, now)?;
+            return Ok(id);
         }
     }
     state.keys.authorize(token, model, now)
@@ -2114,8 +2162,11 @@ async fn authorize_token_identity(
 ) -> Result<crate::keys::KeyId, AuthError> {
     #[cfg(feature = "oauth")]
     if let Some(oauth) = &state.oauth {
-        if token.split('.').count() == 3 {
-            return oauth.authorize_identity(token, now).await;
+        if crate::oauth::is_jwt_shaped(token) {
+            // Identity-only: the external verdict gates on blocked / suspended alone.
+            let id = oauth.authorize_identity(token, now).await?;
+            state.keys.enforce_external(&id, None, true, now)?;
+            return Ok(id);
         }
     }
     state.keys.authorize_identity(token, now)
@@ -2179,6 +2230,9 @@ fn engine_error(err: EngineError) -> Response {
         EngineError::NoTargets(m) => {
             error(StatusCode::NOT_FOUND, format!("model '{m}' has no targets"))
         }
+        EngineError::AllTargetsFailed(e @ ModelError::InvalidRequest(_)) => {
+            error(StatusCode::BAD_REQUEST, e.to_string())
+        }
         EngineError::AllTargetsFailed(e) => error(StatusCode::BAD_GATEWAY, e.to_string()),
         EngineError::RateLimited { retry_after_secs } => with_retry_after(
             error(
@@ -2195,6 +2249,9 @@ fn engine_error(err: EngineError) -> Response {
         ),
         EngineError::BatchNotFound(id) => {
             error(StatusCode::NOT_FOUND, format!("batch '{id}' not found"))
+        }
+        EngineError::ResponseNotFound(id) => {
+            error(StatusCode::NOT_FOUND, format!("response '{id}' not found"))
         }
     }
 }
@@ -2251,6 +2308,11 @@ fn anthropic_engine_error(err: EngineError) -> Response {
             "not_found_error",
             format!("model '{m}' has no targets"),
         ),
+        EngineError::AllTargetsFailed(e @ ModelError::InvalidRequest(_)) => anthropic_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            e.to_string(),
+        ),
         EngineError::AllTargetsFailed(e) => {
             anthropic_error(StatusCode::BAD_GATEWAY, "api_error", e.to_string())
         }
@@ -2279,6 +2341,11 @@ fn anthropic_engine_error(err: EngineError) -> Response {
             StatusCode::NOT_FOUND,
             "not_found_error",
             format!("batch '{id}' not found"),
+        ),
+        EngineError::ResponseNotFound(id) => anthropic_error(
+            StatusCode::NOT_FOUND,
+            "not_found_error",
+            format!("response '{id}' not found"),
         ),
     }
 }

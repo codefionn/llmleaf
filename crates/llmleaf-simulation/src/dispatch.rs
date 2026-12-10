@@ -546,6 +546,7 @@ async fn drive(
                 tools: Vec::new(),
                 tool_choice: None,
                 thinking: None,
+                previous_response: None,
                 extra: Default::default(),
             };
             match engine.run(req, key, request_id, now).await {
@@ -674,6 +675,10 @@ fn engine_err_outcome(err: EngineError, _model: &str) -> Outcome {
         | EngineError::MixedProviderBatch
         | EngineError::BatchNotFound(_) => {
             unreachable!("dispatch scenarios do not submit batches")
+        }
+        // No scenario sets a batch/response id secret or continues a stored response.
+        EngineError::ResponseNotFound(_) => {
+            unreachable!("dispatch scenarios continue no stored response")
         }
     }
 }

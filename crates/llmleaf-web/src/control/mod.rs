@@ -7,7 +7,9 @@
 //!   - `POST /llmleaf/usage`    ← usage/lifecycle batch the core's `UsageReporter` pushes.
 //!
 //! All three are guarded by the optional shared bearer token (`[control].token`). Identity/verdicts are
-//! read-only; usage is append-only. None of them can mutate the core.
+//! read-only; usage is append-only, and each pushed event is range-checked before it is stored (see
+//! [`db::usage::IngestReport`]): a far-future `ts_ms` is clamped to now, stale events and
+//! negative/non-finite/absurd cost or token counts are dropped. None of them can mutate the core.
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -110,7 +112,7 @@ async fn usage(
         return resp;
     }
     match db::usage::ingest(&state.db, &batch.events).await {
-        Ok(n) => Json(serde_json::json!({ "ingested": n })).into_response(),
+        Ok(report) => Json(report).into_response(),
         Err(e) => db_error(e),
     }
 }
@@ -122,4 +124,76 @@ fn db_error(e: sqlx::Error) -> Response {
         Json(serde_json::json!({ "error": "internal error" })),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn serve(state: AppState) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router().with_state(state))
+                .await
+                .unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn usage_push_clamps_forged_future_events() {
+        let st = AppState::for_test("[control]\ntoken = \"t\"\n").await;
+        let base = serve(st).await;
+        let now = db::now_ms();
+        let body = serde_json::json!({ "events": [
+            { "ts_ms": 9_999_999_999_999u64, "event": "usage", "id": "r", "key": "k", "model": "m",
+              "usage": { "total_tokens": 1, "cost_usd": 1000.0 } },
+            { "ts_ms": now, "event": "usage", "id": "r", "key": "k", "model": "m",
+              "usage": { "total_tokens": 1, "cost_usd": -5.0 } },
+            { "ts_ms": now, "event": "request_started", "id": "r", "key": "k", "model": "m" },
+        ]});
+        let resp = reqwest::Client::new()
+            .post(format!("{base}/llmleaf/usage"))
+            .bearer_auth("t")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let report: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(
+            report,
+            serde_json::json!({ "ingested": 2, "clamped": 1, "dropped": 1 })
+        );
+    }
+
+    #[tokio::test]
+    async fn named_key_verdict_is_served_under_raw_id() {
+        let st = AppState::for_test("[control]\ntoken = \"t\"\n").await;
+        db::keys::create(&st.db, "key-7f3a", "$2y$12$h", Some("Team A"), &[])
+            .await
+            .unwrap();
+        // What the limiter does for an event naming "Team A".
+        let ids = db::keys::key_ids(&st.db).await.unwrap();
+        let raw = ids.raw_for_event_key("Team A").unwrap();
+        db::keys::limiter_suspend(&st.db, raw, 9_999_999_999)
+            .await
+            .unwrap();
+
+        let base = serve(st).await;
+        let resp: serde_json::Value = reqwest::Client::new()
+            .get(format!("{base}/llmleaf/verdicts"))
+            .bearer_auth("t")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp["verdicts"]["key-7f3a"]["suspended_until"],
+            serde_json::json!(9_999_999_999u64)
+        );
+    }
 }

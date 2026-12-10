@@ -29,3 +29,18 @@ impl FromRef<AppState> for LeptosOptions {
         state.leptos_options.clone()
     }
 }
+
+#[cfg(test)]
+impl AppState {
+    /// A state for handler tests: in-memory DB, config from `toml`.
+    pub(crate) async fn for_test(toml: &str) -> Self {
+        Self {
+            leptos_options: LeptosOptions::builder().output_name("test").build(),
+            db: crate::db::connect("sqlite::memory:").await.unwrap(),
+            config: Arc::new(WebConfig::from_toml_str(toml).unwrap()),
+            http: reqwest::Client::new(),
+            master_hash: Arc::new(None),
+            terminal: TerminalManager::new(),
+        }
+    }
+}

@@ -67,9 +67,10 @@ impl Default for ServerSection {
 pub struct ControlSection {
     #[serde(default)]
     pub token: Option<Secret>,
-    /// Explicit dev opt-in: serve the control endpoints (and the web terminal) without any credential
-    /// when `[control].token` is unset/unresolvable. Default `false` ⇒ fail closed. Never enable in
-    /// production: `/llmleaf/keys` exposes the full key roster and `/api/terminal/*` is a shell.
+    /// Explicit dev opt-in: serve the control endpoints without any credential when `[control].token`
+    /// is unset/unresolvable, and the web terminal without an operator session (always: the terminal
+    /// never accepts the control token). Default `false` ⇒ fail closed. Never enable in production:
+    /// `/llmleaf/keys` exposes the full key roster and `/api/terminal/*` is a shell.
     #[serde(default)]
     pub allow_unauthenticated: bool,
 }
@@ -124,7 +125,8 @@ pub struct OidcSection {
     pub redirect_url: String,
     #[serde(default = "default_oidc_scopes")]
     pub scopes: Vec<String>,
-    /// If non-empty, only these `sub`/`email` values may log in. Empty ⇒ any IdP-authenticated user.
+    /// If non-empty, only these values may log in, matched against the `sub` and against the `email`
+    /// only when the IdP marks it `email_verified`. Empty ⇒ any IdP-authenticated user.
     #[serde(default)]
     pub allowed_subjects: Vec<String>,
 }

@@ -22,8 +22,8 @@ use tokio::sync::mpsc;
 use crate::fake::{FakeHttpTransport, FakeRealtimeTransport, FakeResponse};
 use crate::transport::{HttpBody, HttpRequest, RealtimeTransport, Transports};
 use crate::{
-    AnthropicProvider, CohereProvider, GeminiProvider, OpenAiCompatProvider, TypeSafeProvider,
-    VertexProvider,
+    AnthropicProvider, CohereProvider, EchoProvider, GeminiProvider, LmStudioProvider,
+    OllamaProvider, OpenAiCompatProvider, TypeSafeProvider, VertexProvider,
 };
 
 /// Build a [`Transports`] whose HTTP side is `http` and whose realtime side is a no-op (the chat /
@@ -66,6 +66,7 @@ fn user_chat(model: &str, text: &str) -> ChatRequest {
         tools: vec![],
         tool_choice: None,
         thinking: None,
+        previous_response: None,
         extra: Default::default(),
     }
 }
@@ -1037,6 +1038,128 @@ async fn responses_status_downgrades(responses_status: u16) {
         urls[1].ends_with("/chat/completions"),
         "then it downgrades to chat/completions: {urls:?}"
     );
+}
+
+#[tokio::test]
+async fn previous_response_goes_out_as_previous_response_id_over_responses() {
+    use std::sync::Mutex;
+
+    // The canonical field goes out as the Responses wire's `previous_response_id`. A 500 ends the
+    // call there: a continuation never retries over chat completions.
+    let captured: Arc<Mutex<Option<HttpRequest>>> = Arc::new(Mutex::new(None));
+    let cap = captured.clone();
+    let http = FakeHttpTransport::new(move |req: &HttpRequest| {
+        *cap.lock().unwrap() = Some(req.clone());
+        Ok(FakeResponse::status(500, "stop here"))
+    });
+    let provider = OpenAiCompatProvider::for_kind("openai", &http_transports(http)).unwrap();
+    let mut req = user_chat("gpt-5", "and then?");
+    req.previous_response = Some("resp_upstream".into());
+    assert!(provider.chat(req, &cx()).await.is_err());
+    let sent = captured
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("a request was sent");
+    assert!(sent.url.ends_with("/responses"), "{}", sent.url);
+    assert_eq!(json_body(&sent)["previous_response_id"], "resp_upstream");
+}
+
+#[tokio::test]
+async fn shared_state_fields_and_unservable_continuations_send_nothing() {
+    let http = FakeHttpTransport::new(|req: &HttpRequest| {
+        panic!("nothing may reach the upstream, but saw {}", req.url)
+    });
+    let transports = http_transports(http);
+
+    // Pass-through fields that reach state shared by every tenant are a client error (400, no
+    // health penalty), on every OpenAI-wire brand.
+    for kind in ["openrouter", "openai", "llmleaf"] {
+        let provider = OpenAiCompatProvider::for_kind(kind, &transports).unwrap();
+        for (key, value) in [
+            ("models", json!(["anthropic/claude-opus-4.1"])),
+            ("previous_response_id", json!("resp_raw")),
+            ("conversation", json!("conv_x")),
+        ] {
+            let mut req = user_chat("m", "hi");
+            req.extra.insert(key.into(), value);
+            assert!(
+                matches!(
+                    provider.chat(req, &cx()).await,
+                    Err(ModelError::InvalidRequest(_))
+                ),
+                "{kind}: {key}"
+            );
+        }
+    }
+
+    // A continuation an instance cannot carry is unsupported (routing falls past, no penalty): a
+    // chat-completions brand, a brand pinned to chat completions, and a Responses flavor that keeps
+    // no response state.
+    let pinned = ProviderCx {
+        settings: serde_json::from_value(json!({ "chat_api": "chat_completions" })).unwrap(),
+        ..cx()
+    };
+    let groq = ProviderCx {
+        settings: serde_json::from_value(json!({ "chat_api": "responses" })).unwrap(),
+        ..cx()
+    };
+    for (kind, cx) in [("deepseek", cx()), ("openai", pinned), ("groq", groq)] {
+        let provider = OpenAiCompatProvider::for_kind(kind, &transports).unwrap();
+        let mut req = user_chat("m", "hi");
+        req.previous_response = Some("resp_upstream".into());
+        assert!(
+            matches!(
+                provider.chat(req, &cx).await,
+                Err(ModelError::Unsupported(_))
+            ),
+            "{kind}"
+        );
+    }
+
+    // Batch lines go out over chat completions on every OpenAI-wire batch flavor.
+    let provider = OpenAiCompatProvider::for_kind("openai", &transports).unwrap();
+    let batch = |request: ChatRequest| llmleaf_model::BatchSpec {
+        items: vec![llmleaf_model::BatchItem {
+            custom_id: "a".into(),
+            request,
+        }],
+    };
+    let mut req = user_chat("m", "hi");
+    req.extra.insert("conversation".into(), json!("conv_x"));
+    assert!(matches!(
+        provider.batch_create(batch(req), &cx()).await,
+        Err(ModelError::InvalidRequest(_))
+    ));
+    let mut req = user_chat("m", "hi");
+    req.previous_response = Some("resp_upstream".into());
+    assert!(matches!(
+        provider.batch_create(batch(req), &cx()).await,
+        Err(ModelError::Unsupported(_))
+    ));
+
+    // The other first-party providers have no stored responses to continue.
+    let providers: Vec<Box<dyn Provider>> = vec![
+        Box::new(AnthropicProvider::new(&transports)),
+        Box::new(GeminiProvider::new(&transports)),
+        Box::new(VertexProvider::new(&transports)),
+        Box::new(CohereProvider::new(&transports)),
+        Box::new(OllamaProvider::new(&transports)),
+        Box::new(LmStudioProvider::new(&transports)),
+        Box::new(EchoProvider),
+    ];
+    for provider in providers {
+        let mut req = user_chat("m", "hi");
+        req.previous_response = Some("resp_upstream".into());
+        assert!(
+            matches!(
+                provider.chat(req, &cx()).await,
+                Err(ModelError::Unsupported(_))
+            ),
+            "{}",
+            provider.name()
+        );
+    }
 }
 
 #[tokio::test]

@@ -13,6 +13,7 @@
 //! failures as [`ModelError::Unavailable`]; status/parse classification (`Upstream`/`Mapping`) happens
 //! in `post_json`/`send_checked` exactly as before.
 
+use std::borrow::Cow;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -131,6 +132,70 @@ impl HttpRequest {
         self.body = HttpBody::Form(FormFields(pairs));
         self
     }
+}
+
+/// RFC 3986 unreserved bytes: the only ones [`percent_encode`] passes through.
+fn is_unreserved(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
+}
+
+/// Bytes a single path segment keeps literal: unreserved plus `@`. RFC 3986 allows `@` in a path
+/// segment and it delimits nothing there; Vertex's versioned publisher ids (`textembedding-gecko@003`)
+/// carry it, and those URLs stay byte-identical to the ids the operator configured.
+fn is_segment_safe(b: u8) -> bool {
+    is_unreserved(b) || b == b'@'
+}
+
+/// Percent-encode every byte `keep` rejects. Borrows when nothing needs encoding, so an ordinary model
+/// or batch id costs one byte scan and no allocation.
+fn encode_with(value: &str, keep: fn(u8) -> bool) -> Cow<'_, str> {
+    if value.bytes().all(keep) {
+        return Cow::Borrowed(value);
+    }
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(value.len() + 16);
+    for b in value.bytes() {
+        if keep(b) {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[usize::from(b >> 4)]));
+            out.push(char::from(HEX[usize::from(b & 0x0F)]));
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// Percent-encode a query-string value: RFC 3986 unreserved bytes pass, every other byte becomes `%XX`.
+pub fn percent_encode(value: &str) -> Cow<'_, str> {
+    encode_with(value, is_unreserved)
+}
+
+/// Turn a consumer- or upstream-supplied value (a model id, a deployment name, a batch or file id) into
+/// exactly ONE URL path segment, or refuse it.
+///
+/// Every provider that puts such a value into a URL path goes through here. Without it, a model id like
+/// `gemini-2.0-flash/../gemini-2.5-pro` is normalized by the URL parser into a different resource, and
+/// `?` or `#` inject a query or fragment, so a consumer could reach any path the upstream credential
+/// can. The rules:
+/// - empty, `.`, `..`, or any ASCII control byte is a [`ModelError::InvalidRequest`] (the request cannot be
+///   mapped onto this upstream; nothing is sent);
+/// - every byte outside RFC 3986 unreserved and `@` is percent-encoded, so `/`, `?`, `#`, `%`, `:` and
+///   spaces become `%XX`. Encoding `%` also defuses an already-encoded `%2e%2e`.
+///
+/// Legitimate ids (letters, digits, `-`, `_`, `.`, `~`, `@`) pass through unchanged and unallocated.
+pub fn path_segment<'a>(what: &str, value: &'a str) -> Result<Cow<'a, str>, ModelError> {
+    if value.is_empty() || value == "." || value == ".." {
+        return Err(ModelError::InvalidRequest(format!(
+            "{what} {value:?} is not a valid upstream path segment"
+        )));
+    }
+    if value.bytes().any(|b| b.is_ascii_control()) {
+        return Err(ModelError::InvalidRequest(format!(
+            "{what} {value:?} contains a control character"
+        )));
+    }
+    Ok(encode_with(value, is_segment_safe))
 }
 
 /// The request body.
@@ -433,4 +498,57 @@ fn to_reqwest_form(form: MultipartForm) -> cyper::multipart::Form {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_ids_pass_through_unallocated() {
+        for id in [
+            "gemini-2.5-pro",
+            "gpt-4o-deploy",
+            "textembedding-gecko@003",
+            "msgbatch_01HkcTjaV5uDC8jWR4ZsDV8d",
+            "batch_6a9c-41f2",
+            "file-abc.v1~x",
+        ] {
+            let seg = path_segment("id", id).unwrap();
+            assert!(matches!(seg, Cow::Borrowed(_)), "{id}");
+            assert_eq!(seg, id);
+        }
+    }
+
+    #[test]
+    fn traversal_query_and_fragment_are_encoded_into_one_segment() {
+        assert_eq!(
+            path_segment("model id", "gem/gemini-2.0-flash/../gemini-2.5-pro").unwrap(),
+            "gem%2Fgemini-2.0-flash%2F..%2Fgemini-2.5-pro"
+        );
+        assert_eq!(
+            path_segment("batch id", "../organization/admin_api_keys?limit=100#").unwrap(),
+            "..%2Forganization%2Fadmin_api_keys%3Flimit%3D100%23"
+        );
+        assert_eq!(path_segment("id", "a:b c%2e").unwrap(), "a%3Ab%20c%252e");
+        assert_eq!(path_segment("id", "%2e%2e").unwrap(), "%252e%252e");
+        assert_eq!(path_segment("id", "é").unwrap(), "%C3%A9");
+    }
+
+    #[test]
+    fn dot_segments_empty_and_control_bytes_are_refused() {
+        for bad in ["", ".", "..", "a\x1fb", "oai\x1f../x", "a\nb", "a\u{7f}"] {
+            let err = path_segment("batch id", bad).unwrap_err();
+            assert!(matches!(err, ModelError::InvalidRequest(_)), "{bad:?}");
+        }
+        // Three dots is an ordinary name, not a dot segment.
+        assert_eq!(path_segment("id", "...").unwrap(), "...");
+    }
+
+    #[test]
+    fn query_values_encode_everything_outside_unreserved() {
+        assert_eq!(percent_encode("ab+/=c-_.~"), "ab%2B%2F%3Dc-_.~");
+        assert_eq!(percent_encode("a@b&c#d"), "a%40b%26c%23d");
+        assert!(matches!(percent_encode("plain"), Cow::Borrowed("plain")));
+    }
 }

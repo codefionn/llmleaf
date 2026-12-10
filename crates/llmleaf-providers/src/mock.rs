@@ -9,7 +9,7 @@ use llmleaf_model::{
     FinishReason, Modality, ModelError, ModelInfo, ResponseStream, Role, SpeechRequest,
     StreamChunk, Thinking, TranscriptionRequest, TranscriptionResponse, Usage, VoiceInfo,
 };
-use llmleaf_provider::{Provider, ProviderCx};
+use llmleaf_provider::{refuse_previous_response, Provider, ProviderCx};
 
 #[derive(Default)]
 pub struct EchoProvider;
@@ -21,6 +21,8 @@ impl Provider for EchoProvider {
     }
 
     async fn chat(&self, req: ChatRequest, cx: &ProviderCx) -> Result<ResponseStream, ModelError> {
+        // An echo keeps no responses to continue from.
+        refuse_previous_response(self.name(), &req)?;
         if req.has_input_audio() {
             return Err(ModelError::Unsupported(
                 "provider 'echo' does not support audio input in chat".into(),
@@ -233,6 +235,7 @@ mod tests {
             tools: vec![],
             tool_choice: None,
             thinking: Some(Thinking::Low),
+            previous_response: None,
             extra: Default::default(),
         };
         let cx = ProviderCx::default();

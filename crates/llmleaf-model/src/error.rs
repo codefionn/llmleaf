@@ -25,6 +25,13 @@ pub enum ModelError {
     #[error("unsupported: {0}")]
     Unsupported(String),
 
+    /// The consumer's request cannot be sent as given (a model id that is not a single URL path
+    /// segment, a field this provider refuses to forward). Nothing was sent upstream, so routing falls
+    /// through to the next target *without* penalizing this provider's health; if every target refuses,
+    /// the consumer gets a 400, not a 502.
+    #[error("invalid request: {0}")]
+    InvalidRequest(String),
+
     /// The request exceeded its deadline.
     #[error("deadline exceeded")]
     Timeout,

@@ -111,6 +111,15 @@ impl Config {
                     k.id
                 )));
             }
+            // `:` is reserved: the bearer splits `id:password` on the first colon, and JWT identities
+            // are `oauth:<claim>` — a static display id with a colon could alias one.
+            if k.id.contains(':') || k.name.as_deref().is_some_and(|n| n.contains(':')) {
+                return Err(ConfigError::Invalid(format!(
+                    "key id '{}' / name contains ':'; ':' is reserved (the bearer splits id:password \
+                     on it, and OAuth identities are namespaced 'oauth:<claim>')",
+                    k.id
+                )));
+            }
             if !ids.insert(k.id.as_str()) {
                 return Err(ConfigError::Invalid(format!(
                     "duplicate key id '{}'; ids must be unique",
@@ -800,7 +809,10 @@ pub struct OAuthConfig {
     /// Allowed signing algorithms (allow-list). Defaults to `["RS256","ES256"]`. `none`/HS* are refused.
     #[serde(default = "default_oauth_algorithms")]
     pub algorithms: Vec<String>,
-    /// Claim whose value becomes the log-safe identity (the `KeyId` stamped on events). Default `sub`.
+    /// Claim whose value names the caller. The log-safe identity (the `KeyId` stamped on events, and
+    /// the id limiter verdicts and `key_params` address) is `"oauth:" + value`, so it can never alias a
+    /// `[[keys]]` id or name (those may not contain `:`). An empty value, or one with control bytes,
+    /// is rejected. Default `sub`.
     #[serde(default = "default_identity_claim")]
     pub identity_claim: String,
     /// Claim holding the caller's roles/groups (a JSON array of strings, or a space-delimited string).
@@ -826,6 +838,10 @@ pub struct OAuthConfig {
     /// Optional RFC 7662 token introspection (revocation). Omitted ⇒ liveness rests on the JWT `exp`.
     #[serde(default)]
     pub introspection: Option<IntrospectionConfig>,
+    /// Clock-skew leeway (seconds) on the `exp` and `nbf` checks. Default 0: a token stops working the
+    /// second it expires. Raise it only to absorb known clock drift between the IdP and this node.
+    #[serde(default)]
+    pub leeway_secs: u64,
 }
 
 /// RFC 7662 token introspection: POST the access token to the IdP and trust its `active` answer, cached
@@ -894,6 +910,19 @@ impl ControlConfig {
     /// an inline `credential` (the two are mutually exclusive — pick the central reference or the
     /// inline shorthand, not both).
     fn validate(&self) -> Result<(), ConfigError> {
+        // Response-phase screening is not wired into the engine. Accepting the phase would let an
+        // operator believe responses are screened while none are; refuse it at load instead.
+        if self
+            .intercept
+            .as_ref()
+            .is_some_and(|h| h.phases.contains(&InterceptPhase::Response))
+        {
+            return Err(ConfigError::Invalid(
+                "[control.intercept] phases = [\"response\"] is not supported yet: only \"request\" \
+                 screening is implemented"
+                    .to_string(),
+            ));
+        }
         let mut seen = HashSet::with_capacity(self.auth.len());
         for a in &self.auth {
             if a.id.trim().is_empty() {
@@ -1197,10 +1226,12 @@ pub struct InterceptHook {
     /// Which phases to intercept. Empty ⇒ the hook never fires (disabled by data). Opt-in is explicit.
     #[serde(default)]
     pub phases: Vec<InterceptPhase>,
-    /// Restrict to these key-ids. `None` ⇒ every key (still gated by `phases`). Per-key opt-in.
+    /// Restrict to these key display ids. `None` ⇒ every key (still gated by `phases`). Entries may
+    /// use `*` wildcards exactly like `allowed_models` (e.g. `"team-a-*"`, `"oauth:*"`).
     #[serde(default)]
     pub keys: Option<Vec<String>>,
-    /// Restrict to these logical models. `None` ⇒ every model. Per-route opt-in.
+    /// Restrict to these logical models. `None` ⇒ every model. Entries may use `*` wildcards exactly
+    /// like `allowed_models` (e.g. `"gem/gemini-2.5-*"`), so a hook can cover what an allow-list grants.
     #[serde(default)]
     pub models: Option<Vec<String>>,
     /// Per-call timeout, ms. The operator pays this latency knowingly. Kept tight by default.
@@ -1315,6 +1346,23 @@ mod tests {
         let cfg = Config::from_toml_str("").unwrap();
         assert_eq!(cfg.server.listen, "127.0.0.1:8080");
         assert!(cfg.providers.is_empty());
+    }
+
+    #[test]
+    fn response_phase_interception_is_refused_at_load() {
+        let toml = r#"
+            [control.intercept]
+            url = "http://screen.internal/intercept"
+            phases = ["request", "response"]
+        "#;
+        let err = Config::from_toml_str(toml).unwrap_err().to_string();
+        assert!(err.contains("response"), "{err}");
+        let ok = r#"
+            [control.intercept]
+            url = "http://screen.internal/intercept"
+            phases = ["request"]
+        "#;
+        assert!(Config::from_toml_str(ok).is_ok());
     }
 
     #[test]
@@ -1746,6 +1794,30 @@ mod tests {
             pw_hash = "$2y$04$def"
         "#;
         assert!(Config::from_toml_str(toml).is_ok());
+    }
+
+    #[test]
+    fn colon_in_key_id_or_name_is_rejected_at_load() {
+        // A name like "oauth:alice" would share a display id with the JWT identity of `sub = alice`.
+        for keys in ["id = \"a\"\nname = \"oauth:alice\"", "id = \"oauth:alice\""] {
+            let toml = format!("[[keys]]\n{keys}\npw_hash = \"$2y$04$abc\"\n");
+            let err = Config::from_toml_str(&toml).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::Invalid(ref m) if m.contains("':' is reserved")),
+                "{err}"
+            );
+        }
+        let ok = "[[keys]]\nid = \"a\"\nname = \"team-a\"\npw_hash = \"$2y$04$abc\"\n";
+        assert!(Config::from_toml_str(ok).is_ok());
+    }
+
+    #[test]
+    fn oauth_leeway_defaults_to_zero_and_parses() {
+        let base = "[oauth]\nissuer = \"https://idp.test/\"\naudience = [\"llmleaf\"]\n";
+        let cfg = Config::from_toml_str(base).unwrap();
+        assert_eq!(cfg.oauth.unwrap().leeway_secs, 0);
+        let cfg = Config::from_toml_str(&format!("{base}leeway_secs = 30\n")).unwrap();
+        assert_eq!(cfg.oauth.unwrap().leeway_secs, 30);
     }
 
     #[test]

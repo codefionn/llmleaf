@@ -35,10 +35,10 @@ use std::sync::Arc;
 
 use crate::gemini::{
     ensure_supported, gemini_sse_to_stream, gemini_to_chunks, google_oauth_defaults,
-    google_oauth_headers, query_escape, request_to_gemini,
+    google_oauth_headers, request_to_gemini,
 };
 use crate::http::{post_json, send_checked};
-use crate::transport::{HttpRequest, HttpTransport, Transports};
+use crate::transport::{path_segment, percent_encode, HttpRequest, HttpTransport, Transports};
 
 /// The global (region-less) host. Used when `location = "global"` or no location is configured. Regional
 /// deployments derive `https://{location}-aiplatform.googleapis.com` instead.
@@ -89,8 +89,9 @@ impl VertexProvider {
                 ModelError::Mapping("vertex provider requires `settings.location`".into())
             })?;
         Ok(format!(
-            "{}/v1/projects/{project}/locations/{location}/publishers/google/models/{model}",
-            self.host(cx)
+            "{}/v1/projects/{project}/locations/{location}/publishers/google/models/{}",
+            self.host(cx),
+            path_segment("model id", model)?
         ))
     }
 
@@ -136,7 +137,7 @@ impl Provider for VertexProvider {
             if let Some(tok) = &page_token {
                 // Opaque tokens may hold `+`, `/` or `=`; unescaped they corrupt the query.
                 url.push_str("&pageToken=");
-                url.push_str(&query_escape(tok));
+                url.push_str(&percent_encode(tok));
             }
             let req = self.auth(HttpRequest::get(&url), cx);
             let value = post_json(&*self.http, req).await?;
@@ -414,6 +415,7 @@ mod tests {
             tools: vec![],
             tool_choice: None,
             thinking: None,
+            previous_response: None,
             extra: Default::default(),
         };
         let wire = request_to_gemini(&req);
@@ -503,5 +505,31 @@ mod tests {
         assert_eq!(info.extra["openSourceCategory"], "PROPRIETARY");
         // No `name` → skipped.
         assert!(vertex_publisher_to_info(&json!({ "versionId": "1" })).is_none());
+    }
+
+    #[test]
+    fn model_id_is_one_resource_segment() {
+        let p = VertexProvider::new(&crate::transport::Transports::fake());
+        let cx = cx_with(
+            json!({ "project": "proj", "location": "us-central1" }),
+            None,
+        );
+        // Versioned publisher ids keep their literal `@`: byte-identical to before.
+        assert_eq!(
+            p.resource_base(&cx, "textembedding-gecko@003").unwrap(),
+            "https://us-central1-aiplatform.googleapis.com/v1/projects/proj/locations/us-central1/publishers/google/models/textembedding-gecko@003"
+        );
+        assert!(p
+            .resource_base(&cx, "gemini-2.0-flash/../../../../x?y#")
+            .unwrap()
+            .ends_with(
+                "/publishers/google/models/gemini-2.0-flash%2F..%2F..%2F..%2F..%2Fx%3Fy%23"
+            ));
+        for bad in ["..", ".", "", "a\x7f"] {
+            assert!(matches!(
+                p.resource_base(&cx, bad),
+                Err(ModelError::InvalidRequest(_))
+            ));
+        }
     }
 }

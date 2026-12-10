@@ -24,7 +24,7 @@ use llmleaf_model::{
     ChatRequest, EmbeddingRequest, EmbeddingResponse, Modality, ModelError, ModelInfo,
     ResponseStream,
 };
-use llmleaf_provider::{Provider, ProviderCx};
+use llmleaf_provider::{refuse_previous_response, Provider, ProviderCx};
 use serde_json::Value;
 
 use std::sync::Arc;
@@ -32,7 +32,7 @@ use std::sync::Arc;
 use crate::http::{post_json, send_checked};
 use crate::openai_wire::{
     embedding_request_to_openai, openai_sse_to_stream, openai_to_chunks, openai_to_embeddings,
-    request_to_openai,
+    refuse_shared_state_fields, request_to_openai,
 };
 use crate::transport::{HttpRequest, HttpTransport, Transports};
 
@@ -76,6 +76,8 @@ impl Provider for LmStudioProvider {
     }
 
     async fn chat(&self, req: ChatRequest, cx: &ProviderCx) -> Result<ResponseStream, ModelError> {
+        refuse_shared_state_fields(&req.extra)?;
+        refuse_previous_response(self.name(), &req)?;
         if req.has_input_audio() {
             return Err(ModelError::Unsupported(
                 "provider 'lmstudio' does not support audio input in chat".into(),

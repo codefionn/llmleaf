@@ -194,6 +194,7 @@ mod tests {
             tools: Vec::new(),
             tool_choice: None,
             thinking: None,
+            previous_response: None,
             extra: Default::default(),
         }
     }

@@ -31,13 +31,17 @@ or
 
 - `POST /api/terminal/create  {"cols":80,"rows":24} -> {"id","cwd":"/workspace","pid"}`
 - `GET  /api/terminal/list   -> {"sessions":[{"id","cwd","histfile"}]}`
-- `WS   /api/terminal/:id/attach  <-> raw PTY bytes, JSON resize: {"resize":{"cols":80,"rows":24}}`
-- `DELETE /api/terminal/:id  -> {"removed": id}`
+- `WS   /api/terminal/{id}/attach  <-> raw PTY bytes, JSON resize: {"resize":{"cols":80,"rows":24}}`
+- `DELETE /api/terminal/{id}  -> {"removed": id}`
 
-Auth: EITHER operator session cookie OR `Authorization: Bearer <control.token>`.
-Remote agents use the bearer path — they have no host to fork, so they POST
-to the workspace agent directly. Local UI uses the session cookie.
+Auth: operator session cookie only. The control token (`[control].token`) is
+not accepted: every core node holds it, and it must not double as a shell
+credential. The WebSocket attach also refuses a cross-origin `Origin`. The
+only other way in is the dev opt-in `[control].allow_unauthenticated = true`.
 
 CWD is always `${WORKSPACE_FOLDER} -> /workspace -> current_dir`, per-tab
-HISTFILE is `/tmp/agent-session/history.{id}`, env is isolated.
+HISTFILE is `/tmp/agent-session/history.{id}`. The shell gets a minimal env
+(PATH, HOME, USER, LOGNAME, SHELL, LANG, LANGUAGE, LC_ALL, LC_CTYPE, TZ, plus
+TERM/HISTFILE/PWD),
+never the server's own, so secrets passed to llmleaf-web via env stay out.
 

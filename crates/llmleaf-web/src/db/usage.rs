@@ -2,19 +2,83 @@
 //! The web app is the downstream "others account" half of SOUL.md principle 5: the core observes and
 //! forgets; here we store and aggregate.
 
+use serde::Serialize;
 use sqlx::{QueryBuilder, Row, Sqlite};
 
-use super::{now_secs, Db};
+use super::{now_ms, now_secs, Db};
 use crate::dto::{EventRow, UsageBy, UsagePoint, UsageTotals};
 use crate::wire::{Envelope, Event};
 
-/// Insert a pushed batch of events in one transaction. Unknown variants are stored as `kind='unknown'`
-/// so nothing is silently dropped. Returns the number of rows written.
-pub async fn ingest(db: &Db, events: &[Envelope]) -> Result<u64, sqlx::Error> {
+/// Events older than this are pruned by the limiter's housekeeping, and refused at ingest (they would
+/// be pruned on the next pass anyway).
+pub const EVENT_RETENTION_SECS: u64 = 90 * 86_400;
+/// How far ahead of this server's clock a pushed `ts_ms` may be (core-node clock skew). Anything later
+/// is clamped to "now": stored verbatim, a far-future event would never age out of retention or out of
+/// the limiter's windows, so one forged cost event could suspend a key forever.
+pub const MAX_FUTURE_SKEW_MS: u64 = 5 * 60 * 1000;
+/// Per-event token ceiling. Far above any real request, and low enough that SQLite's integer `SUM`
+/// can't overflow (which would fail every limiter pass) and the `u64 -> i64` store can't wrap negative.
+const MAX_EVENT_TOKENS: u64 = 1 << 40;
+/// Per-event cost ceiling in USD. No single request costs this; a larger value is forged or broken.
+const MAX_EVENT_COST_USD: f64 = 1e6;
+
+/// What [`ingest`] did with a pushed batch. Returned to the pusher as the response body.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct IngestReport {
+    /// Rows written (including clamped ones).
+    pub ingested: u64,
+    /// Events whose `ts_ms` was too far in the future and was stored as "now".
+    pub clamped: u64,
+    /// Events refused: older than retention, or carrying negative/non-finite/absurd cost or tokens.
+    pub dropped: u64,
+}
+
+/// The `ts_ms` to store for an event, or `None` to drop it. Returns `(ts, clamped)`.
+fn admit_ts(ts_ms: u64, now_ms: u64) -> Option<(u64, bool)> {
+    let oldest = now_ms.saturating_sub(EVENT_RETENTION_SECS * 1000);
+    if ts_ms < oldest {
+        return None;
+    }
+    if ts_ms > now_ms.saturating_add(MAX_FUTURE_SKEW_MS) {
+        return Some((now_ms, true));
+    }
+    Some((ts_ms, false))
+}
+
+/// Whether an event's accounting fields are sane: cost finite, non-negative and bounded; token counts
+/// bounded. Only `usage` events carry them.
+fn accounting_ok(event: &Event) -> bool {
+    let Event::Usage { usage, .. } = event else {
+        return true;
+    };
+    let cost_ok = usage
+        .cost_usd
+        .is_none_or(|c| c.is_finite() && (0.0..=MAX_EVENT_COST_USD).contains(&c));
+    let tokens_ok = [
+        usage.prompt_tokens,
+        usage.completion_tokens,
+        usage.total_tokens,
+    ]
+    .iter()
+    .all(|&t| t <= MAX_EVENT_TOKENS);
+    cost_ok && tokens_ok
+}
+
+/// Insert a pushed batch of events in one transaction. Unknown variants are stored as `kind='unknown'`.
+/// Each event is checked first (see [`IngestReport`]): a bad event is dropped on its own, never the
+/// whole batch, because the core discards a batch the sink rejects.
+pub async fn ingest(db: &Db, events: &[Envelope]) -> Result<IngestReport, sqlx::Error> {
+    let now = now_ms();
+    let mut report = IngestReport::default();
     let mut tx = db.begin().await?;
-    let mut n = 0u64;
     for env in events {
-        let ts = env.ts_ms as i64;
+        let admitted = admit_ts(env.ts_ms, now).filter(|_| accounting_ok(&env.event));
+        let Some((ts, clamped)) = admitted else {
+            report.dropped += 1;
+            continue;
+        };
+        report.clamped += clamped as u64;
+        let ts = ts as i64;
         let (kind, request_id, key_id, model, provider, pt, ct, tt, cost, detail) =
             decompose(&env.event);
         sqlx::query(
@@ -36,10 +100,18 @@ pub async fn ingest(db: &Db, events: &[Envelope]) -> Result<u64, sqlx::Error> {
         .bind(detail)
         .execute(&mut *tx)
         .await?;
-        n += 1;
+        report.ingested += 1;
     }
     tx.commit().await?;
-    Ok(n)
+    if report.clamped + report.dropped > 0 {
+        tracing::warn!(
+            clamped = report.clamped,
+            dropped = report.dropped,
+            "usage push carried out-of-range events (future ts clamped; stale or bad-accounting \
+             events dropped)"
+        );
+    }
+    Ok(report)
 }
 
 type Decomposed = (
@@ -143,12 +215,14 @@ fn decompose(event: &Event) -> Decomposed {
 }
 
 /// `requests` counts `request_started`; token/cost sums come from `usage` rows. Combined into one pass.
+/// Cost sums use `ELSE 0.0`: with `ELSE 0` a window holding no `usage` row sums to an INTEGER, which
+/// fails to decode as `f64`.
 const TOTALS_SELECT: &str = "
     COALESCE(SUM(CASE WHEN kind='request_started' THEN 1 ELSE 0 END), 0) AS requests,
     COALESCE(SUM(CASE WHEN kind='usage' THEN prompt_tokens ELSE 0 END), 0) AS pt,
     COALESCE(SUM(CASE WHEN kind='usage' THEN completion_tokens ELSE 0 END), 0) AS ct,
     COALESCE(SUM(CASE WHEN kind='usage' THEN total_tokens ELSE 0 END), 0) AS tt,
-    COALESCE(SUM(CASE WHEN kind='usage' THEN cost ELSE 0 END), 0.0) AS cost
+    COALESCE(SUM(CASE WHEN kind='usage' THEN cost ELSE 0.0 END), 0.0) AS cost
 ";
 
 fn row_to_totals(r: &sqlx::sqlite::SqliteRow) -> UsageTotals {
@@ -183,7 +257,7 @@ pub async fn series(
         SELECT (ts_ms / ?) * ? AS bucket,
                COALESCE(SUM(CASE WHEN kind='request_started' THEN 1 ELSE 0 END), 0) AS requests,
                COALESCE(SUM(CASE WHEN kind='usage' THEN total_tokens ELSE 0 END), 0) AS tokens,
-               COALESCE(SUM(CASE WHEN kind='usage' THEN cost ELSE 0 END), 0.0) AS cost
+               COALESCE(SUM(CASE WHEN kind='usage' THEN cost ELSE 0.0 END), 0.0) AS cost
         FROM events WHERE ts_ms >= ?
         GROUP BY bucket ORDER BY bucket";
     let rows = sqlx::query(sql)
@@ -271,14 +345,20 @@ pub async fn recent(db: &Db, limit: u32) -> Result<Vec<EventRow>, sqlx::Error> {
         .collect())
 }
 
-/// Limiter input: a key's `usage` cost and `request_started` count since `since_ms`.
-pub async fn key_window(db: &Db, key_id: &str, since_ms: u64) -> Result<(f64, u64), sqlx::Error> {
+/// Limiter input: a key's `usage` cost and `request_started` count since `since_ms`. `event_key` is the
+/// key as events name it (its display id: the name if set, else the raw id), see
+/// [`super::keys::KeyIds::event_key_for_raw`].
+pub async fn key_window(
+    db: &Db,
+    event_key: &str,
+    since_ms: u64,
+) -> Result<(f64, u64), sqlx::Error> {
     let row = sqlx::query(
-        "SELECT COALESCE(SUM(CASE WHEN kind='usage' THEN cost ELSE 0 END), 0.0) AS cost,
+        "SELECT COALESCE(SUM(CASE WHEN kind='usage' THEN cost ELSE 0.0 END), 0.0) AS cost,
                 COALESCE(SUM(CASE WHEN kind='request_started' THEN 1 ELSE 0 END), 0) AS requests
          FROM events WHERE key_id = ? AND ts_ms >= ?",
     )
-    .bind(key_id)
+    .bind(event_key)
     .bind(since_ms as i64)
     .fetch_one(db)
     .await?;
@@ -288,7 +368,8 @@ pub async fn key_window(db: &Db, key_id: &str, since_ms: u64) -> Result<(f64, u6
     ))
 }
 
-/// Distinct key ids seen on the event stream since `since_ms` (limiter scan scope).
+/// Distinct event keys (display ids, not raw ids) seen on the event stream since `since_ms` (limiter
+/// scan scope; map them with [`super::keys::KeyIds::raw_for_event_key`]).
 pub async fn active_keys(db: &Db, since_ms: u64) -> Result<Vec<String>, sqlx::Error> {
     let rows =
         sqlx::query("SELECT DISTINCT key_id FROM events WHERE key_id IS NOT NULL AND ts_ms >= ?")
@@ -315,6 +396,7 @@ pub fn since_secs_ago(secs: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::now_ms;
     use crate::wire::Usage;
 
     async fn mem() -> Db {
@@ -328,9 +410,11 @@ mod tests {
     #[tokio::test]
     async fn ingest_and_totals() {
         let db = mem().await;
+        // Recent timestamps: anything older than retention is refused at ingest.
+        let t0 = now_ms() - 60_000;
         let batch = vec![
             ev(
-                1000,
+                t0 + 1000,
                 Event::RequestStarted {
                     id: "r1".into(),
                     key: "k1".into(),
@@ -339,7 +423,7 @@ mod tests {
                 },
             ),
             ev(
-                1100,
+                t0 + 1100,
                 Event::Usage {
                     id: "r1".into(),
                     key: "k1".into(),
@@ -353,14 +437,14 @@ mod tests {
                 },
             ),
             ev(
-                1200,
+                t0 + 1200,
                 Event::RequestCompleted {
                     id: "r1".into(),
                     finish: Some("stop".into()),
                 },
             ),
             ev(
-                2000,
+                t0 + 2000,
                 Event::RequestStarted {
                     id: "r2".into(),
                     key: "k2".into(),
@@ -369,7 +453,7 @@ mod tests {
                 },
             ),
             ev(
-                2100,
+                t0 + 2100,
                 Event::Usage {
                     id: "r2".into(),
                     key: "k2".into(),
@@ -383,7 +467,15 @@ mod tests {
                 },
             ),
         ];
-        assert_eq!(ingest(&db, &batch).await.unwrap(), 5);
+        let report = ingest(&db, &batch).await.unwrap();
+        assert_eq!(
+            report,
+            IngestReport {
+                ingested: 5,
+                clamped: 0,
+                dropped: 0
+            }
+        );
 
         let t = totals_since(&db, 0).await.unwrap();
         assert_eq!(t.requests, 2);
@@ -398,8 +490,141 @@ mod tests {
         assert!((cost - 0.5).abs() < 1e-9);
         assert_eq!(reqs, 1);
 
+        // An empty window, and one with requests but no usage rows, both decode (cost is REAL 0.0,
+        // not INTEGER 0).
+        assert_eq!(key_window(&db, "k1", t0 + 1150).await.unwrap(), (0.0, 0));
+        let started_only = [ev(
+            t0 + 3000,
+            Event::RequestStarted {
+                id: "r3".into(),
+                key: "k3".into(),
+                model: "demo".into(),
+                request: None,
+            },
+        )];
+        ingest(&db, &started_only).await.unwrap();
+        assert_eq!(key_window(&db, "k3", 0).await.unwrap(), (0.0, 1));
+        assert_eq!(totals_since(&db, t0 + 2500).await.unwrap().cost, 0.0);
+        assert_eq!(series(&db, t0 + 2500, 60_000).await.unwrap()[0].cost, 0.0);
+
         let recent = recent(&db, 10).await.unwrap();
-        assert_eq!(recent.len(), 5);
-        assert_eq!(recent[0].request_id, "r2"); // newest first
+        assert_eq!(recent.len(), 6);
+        assert_eq!(recent[0].request_id, "r3"); // newest first
+    }
+
+    fn usage_ev(ts_ms: u64, key: &str, usage: Usage) -> Envelope {
+        ev(
+            ts_ms,
+            Event::Usage {
+                id: "r".into(),
+                key: key.into(),
+                model: "m".into(),
+                usage,
+            },
+        )
+    }
+
+    fn cost(c: f64) -> Usage {
+        Usage {
+            total_tokens: 1,
+            cost_usd: Some(c),
+            ..Usage::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn far_future_event_is_clamped_and_ages_out() {
+        let db = mem().await;
+        let report = ingest(&db, &[usage_ev(9_999_999_999_999, "victim", cost(100.0))])
+            .await
+            .unwrap();
+        assert_eq!((report.ingested, report.clamped), (1, 1));
+        let stored: i64 = sqlx::query_scalar("SELECT MAX(ts_ms) FROM events")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert!(stored as u64 <= now_ms());
+        // It is an ordinary "now" event: pruning past it removes it, so it can't pin a cap forever.
+        assert_eq!(prune_before(&db, now_ms() + 1).await.unwrap(), 1);
+        assert_eq!(key_window(&db, "victim", 0).await.unwrap().0, 0.0);
+    }
+
+    #[tokio::test]
+    async fn small_clock_skew_is_kept_verbatim() {
+        let db = mem().await;
+        let ahead = now_ms() + 60_000; // a core node one minute fast
+        let report = ingest(&db, &[usage_ev(ahead, "k", cost(1.0))])
+            .await
+            .unwrap();
+        assert_eq!(
+            report,
+            IngestReport {
+                ingested: 1,
+                clamped: 0,
+                dropped: 0
+            }
+        );
+        let stored: i64 = sqlx::query_scalar("SELECT ts_ms FROM events")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(stored as u64, ahead);
+    }
+
+    #[tokio::test]
+    async fn bad_events_are_dropped_individually() {
+        let db = mem().await;
+        let now = now_ms();
+        let huge = Usage {
+            total_tokens: u64::MAX, // would wrap to -1 as i64 and overflow SUM
+            ..Usage::default()
+        };
+        let batch = [
+            usage_ev(now, "k", cost(-50.0)),
+            usage_ev(now, "k", cost(f64::NAN)),
+            usage_ev(now, "k", cost(f64::INFINITY)),
+            usage_ev(now, "k", cost(1e300)),
+            usage_ev(now, "k", huge),
+            usage_ev(now - (EVENT_RETENTION_SECS + 60) * 1000, "k", cost(1.0)), // stale
+            usage_ev(now, "k", cost(0.25)),                                     // legit
+        ];
+        let report = ingest(&db, &batch).await.unwrap();
+        assert_eq!(
+            report,
+            IngestReport {
+                ingested: 1,
+                clamped: 0,
+                dropped: 6
+            }
+        );
+        let (c, _) = key_window(&db, "k", 0).await.unwrap();
+        assert!((c - 0.25).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn real_core_payload_is_accepted_whole() {
+        // The wire.rs contract body, with timestamps moved to "now".
+        let t = now_ms();
+        let body = format!(
+            r#"{{ "events": [
+                {{ "ts_ms": {t}, "event": "request_started", "id": "r1", "key": "demo-team", "model": "gpt-4o" }},
+                {{ "ts_ms": {t}, "event": "request_routed", "id": "r1", "provider": "openai-main", "upstream_model": "gpt-4o" }},
+                {{ "ts_ms": {t}, "event": "usage", "id": "r1", "key": "demo-team", "model": "gpt-4o",
+                  "usage": {{ "prompt_tokens": 12, "completion_tokens": 34, "total_tokens": 46, "cost_usd": 0.0009 }} }},
+                {{ "ts_ms": {t}, "event": "request_completed", "id": "r1", "finish": "stop" }},
+                {{ "ts_ms": {t}, "event": "some_future_event", "whatever": 5 }}
+            ] }}"#
+        );
+        let batch: crate::wire::UsageBatch = serde_json::from_str(&body).unwrap();
+        let db = mem().await;
+        let report = ingest(&db, &batch.events).await.unwrap();
+        assert_eq!(
+            report,
+            IngestReport {
+                ingested: 5,
+                clamped: 0,
+                dropped: 0
+            }
+        );
     }
 }

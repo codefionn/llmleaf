@@ -7,6 +7,11 @@
 //! request cap. When a key trips a cap the limiter *suspends* it (never blocks — a block is an operator
 //! decision); once the key falls back under the cap a later pass lifts the limiter-set suspension. The
 //! limiter only ever touches suspensions it set (`verdict_source='limiter'`), never an operator's.
+//!
+//! Key naming: the core reports usage under a key's *display id* (its name if set, else its id), while
+//! verdicts are served and stored under the *raw id*. The pass works in raw ids and translates with
+//! [`db::keys::KeyIds`] at the two edges: event key → raw id for the scan scope, raw id → event key
+//! for the window sums.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,12 +21,11 @@ use tokio::time::{interval, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::WebConfig;
-use crate::db::{self, now_secs, usage::since_secs_ago, Db};
+use crate::db::usage::{since_secs_ago, EVENT_RETENTION_SECS};
+use crate::db::{self, now_secs, Db};
 
 const DAY_SECS: u64 = 86_400;
 const COST_WINDOW_SECS: u64 = 30 * DAY_SECS;
-/// Events older than this are pruned each pass (bounded storage; the dashboards cover the recent past).
-const EVENT_RETENTION_SECS: u64 = 90 * DAY_SECS;
 
 /// Spawn the limiter + housekeeping loop. Ticks every `limiter.interval_secs`.
 pub fn spawn(config: Arc<WebConfig>, db: Db, shutdown: CancellationToken) -> JoinHandle<()> {
@@ -62,17 +66,26 @@ async fn pass(config: &WebConfig, db: &Db) -> Result<(), sqlx::Error> {
     let cost_window = since_secs_ago(COST_WINDOW_SECS);
     let req_window = since_secs_ago(DAY_SECS);
 
-    // Scan keys with recent activity AND keys the limiter currently has suspended — the latter so a
-    // quiet key whose spend has aged out still gets its auto-suspension lifted.
+    // Scan (by RAW id) keys with recent activity AND keys the limiter currently has suspended — the
+    // latter so a quiet key whose spend has aged out still gets its auto-suspension lifted. Event keys
+    // that match no roster key (config-file keys, deleted keys) have no verdict row to set.
+    let ids = db::keys::key_ids(db).await?;
     let mut scope: std::collections::HashSet<String> = db::usage::active_keys(db, cost_window)
         .await?
-        .into_iter()
+        .iter()
+        .filter_map(|event_key| ids.raw_for_event_key(event_key))
+        .map(str::to_owned)
         .collect();
     scope.extend(db::keys::limiter_suspended_ids(db).await?);
 
     for key in scope {
-        let (cost30, _) = db::usage::key_window(db, &key, cost_window).await?;
-        let (_, reqs24) = db::usage::key_window(db, &key, req_window).await?;
+        let Some(event_key) = ids.event_key_for_raw(&key) else {
+            // Shadowed by a display-id collision (the core drops it), so it has no traffic to meter.
+            db::keys::limiter_clear(db, &key).await?;
+            continue;
+        };
+        let (cost30, _) = db::usage::key_window(db, event_key, cost_window).await?;
+        let (_, reqs24) = db::usage::key_window(db, event_key, req_window).await?;
 
         let mut suspend_until: Option<u64> = None;
         if cost_cap > 0.0 && cost30 >= cost_cap {
@@ -165,5 +178,106 @@ mod tests {
         pass(&cfg(5.0, 0), &db).await.unwrap();
         let v = db::keys::verdicts(&db).await.unwrap();
         assert!(v.get("spend").and_then(|x| x.suspended_until).is_none());
+    }
+
+    fn started(ts_ms: u64, key: &str) -> Envelope {
+        Envelope {
+            ts_ms,
+            event: Event::RequestStarted {
+                id: "r".into(),
+                key: key.into(),
+                model: "m".into(),
+                request: None,
+            },
+        }
+    }
+
+    fn spent(ts_ms: u64, key: &str, cost_usd: f64) -> Envelope {
+        Envelope {
+            ts_ms,
+            event: Event::Usage {
+                id: "r".into(),
+                key: key.into(),
+                model: "m".into(),
+                usage: Usage {
+                    total_tokens: 1,
+                    cost_usd: Some(cost_usd),
+                    ..Usage::default()
+                },
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn named_key_trips_cost_cap_under_its_raw_id() {
+        let db = mem().await;
+        // A named key: the core reports its usage as "Team A", verdicts address it as "key-7f3a".
+        db::keys::create(&db, "key-7f3a", "$2y$12$h", Some("Team A"), &[])
+            .await
+            .unwrap();
+        let now = db::now_ms();
+        db::usage::ingest(&db, &[started(now, "Team A"), spent(now, "Team A", 10.0)])
+            .await
+            .unwrap();
+
+        pass(&cfg(5.0, 0), &db).await.unwrap();
+        let v = db::keys::verdicts(&db).await.unwrap();
+        assert!(v["key-7f3a"].suspended_until.is_some(), "{v:?}");
+        assert!(!v.contains_key("Team A"));
+
+        // Spend ages out: the lift path finds the key by raw id too.
+        db::usage::prune_before(&db, now + 1).await.unwrap();
+        pass(&cfg(5.0, 0), &db).await.unwrap();
+        assert!(db::keys::verdicts(&db).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn named_key_trips_request_cap() {
+        let db = mem().await;
+        db::keys::create(&db, "key-1", "$2y$12$h", Some("batch-jobs"), &[])
+            .await
+            .unwrap();
+        let now = db::now_ms();
+        let events: Vec<_> = (0..3).map(|_| started(now, "batch-jobs")).collect();
+        db::usage::ingest(&db, &events).await.unwrap();
+        pass(&cfg(0.0, 3), &db).await.unwrap();
+        let v = db::keys::verdicts(&db).await.unwrap();
+        assert!(v["key-1"].suspended_until.is_some(), "{v:?}");
+    }
+
+    #[tokio::test]
+    async fn events_under_a_raw_id_do_not_meter_a_named_key() {
+        // Once a key has a name the core never reports it by raw id; spend booked under the raw id
+        // (from an unrelated key or config entry of that name) must not suspend it.
+        let db = mem().await;
+        db::keys::create(&db, "key-1", "$2y$12$h", Some("Team A"), &[])
+            .await
+            .unwrap();
+        let now = db::now_ms();
+        db::usage::ingest(&db, &[spent(now, "key-1", 10.0)])
+            .await
+            .unwrap();
+        pass(&cfg(5.0, 0), &db).await.unwrap();
+        assert!(db::keys::verdicts(&db).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn display_id_collision_resolves_like_the_core() {
+        // "b" is named "a", colliding with key "a"'s display id; the core keeps the first by id ("a").
+        let db = mem().await;
+        db::keys::create(&db, "a", "$2y$12$h", None, &[])
+            .await
+            .unwrap();
+        db::keys::create(&db, "b", "$2y$12$h", Some("a"), &[])
+            .await
+            .unwrap();
+        let now = db::now_ms();
+        db::usage::ingest(&db, &[spent(now, "a", 10.0)])
+            .await
+            .unwrap();
+        pass(&cfg(5.0, 0), &db).await.unwrap();
+        let v = db::keys::verdicts(&db).await.unwrap();
+        assert!(v["a"].suspended_until.is_some());
+        assert!(!v.contains_key("b"));
     }
 }

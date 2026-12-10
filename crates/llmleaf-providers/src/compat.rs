@@ -16,8 +16,8 @@ use llmleaf_model::{
     TranscriptionResponse, VoiceInfo,
 };
 use llmleaf_provider::{
-    OAuthClientAuth, OAuthDefaults, OAuthRequestFormat, Provider, ProviderCx, RealtimeParams,
-    RealtimePeer,
+    refuse_previous_response, OAuthClientAuth, OAuthDefaults, OAuthRequestFormat, Provider,
+    ProviderCx, RealtimeParams, RealtimePeer,
 };
 use serde_json::{json, Map, Value};
 
@@ -35,10 +35,13 @@ use crate::openai_wire::{
     mistral_voices_to_canonical, openai_error_frame, openai_speech_model, openai_sse_to_stream,
     openai_sse_to_stream_checked, openai_to_chunks, openai_to_embeddings, openai_to_rerank,
     openai_to_transcription, openai_voices, openai_wire_models_to_canonical,
-    openrouter_to_transcription, request_to_openai_with, rerank_request_to_openai,
-    speech_request_to_openai, transcription_request_to_openrouter, ReasoningReplay,
+    openrouter_to_transcription, refuse_shared_state_fields, request_to_openai_with,
+    rerank_request_to_openai, speech_request_to_openai, transcription_request_to_openrouter,
+    ReasoningReplay,
 };
-use crate::transport::{HttpRequest, HttpTransport, MultipartForm, RealtimeTransport, Transports};
+use crate::transport::{
+    path_segment, HttpRequest, HttpTransport, MultipartForm, RealtimeTransport, Transports,
+};
 
 /// How a brand presents its API key.
 #[derive(Clone, Copy, Debug)]
@@ -844,24 +847,30 @@ impl OpenAiCompatProvider {
     /// Build the URL for an OpenAI-wire operation (`chat/completions`, `embeddings`, `audio/speech`,
     /// `audio/transcriptions`). Standard brands append the path; Azure addresses it under a per-model
     /// deployment. One shape serves every modality (decision filter: quirks in one place).
-    fn url_for(&self, cx: &ProviderCx, model: &str, op: &str) -> String {
+    ///
+    /// The Azure deployment name comes from the request's model id, so it goes through
+    /// [`path_segment`]: a crafted id must not reach another deployment or path.
+    fn url_for(&self, cx: &ProviderCx, model: &str, op: &str) -> Result<String, ModelError> {
         let endpoint = cx
             .endpoint
             .as_deref()
             .unwrap_or(self.brand.default_endpoint)
             .trim_end_matches('/');
         match self.brand.url_style {
-            UrlStyle::Standard => format!("{endpoint}/{op}"),
+            UrlStyle::Standard => Ok(format!("{endpoint}/{op}")),
             UrlStyle::Azure => {
                 let api_version = cx
                     .setting_str("api_version")
                     .unwrap_or(self.brand.default_api_version);
-                format!("{endpoint}/openai/deployments/{model}/{op}?api-version={api_version}")
+                let deployment = path_segment("deployment", model)?;
+                Ok(format!(
+                    "{endpoint}/openai/deployments/{deployment}/{op}?api-version={api_version}"
+                ))
             }
         }
     }
 
-    fn build_url(&self, cx: &ProviderCx, model: &str) -> String {
+    fn build_url(&self, cx: &ProviderCx, model: &str) -> Result<String, ModelError> {
         self.url_for(cx, model, "chat/completions")
     }
 
@@ -908,12 +917,7 @@ impl OpenAiCompatProvider {
     /// or pin OpenAI/xAI back to chat completions. The audio-specific override accepts the same values
     /// and wins only for audio-bearing requests, allowing ordinary chat to stay on Responses.
     fn effective_chat_api(&self, cx: &ProviderCx, req: &ChatRequest) -> ChatApi {
-        let mut api = self.brand.chat_api;
-        match cx.setting_str("chat_api") {
-            Some("responses") => api = ChatApi::Responses,
-            Some("chat_completions") | Some("completions") => api = ChatApi::Completions,
-            _ => {} // absent or unrecognized: keep the brand default.
-        }
+        let mut api = self.configured_chat_api(cx);
         if req.has_input_audio() {
             match cx.setting_str("chat_with_audio_input_api") {
                 Some("responses") => return ChatApi::Responses,
@@ -930,6 +934,25 @@ impl OpenAiCompatProvider {
             api = ChatApi::Completions;
         }
         api
+    }
+
+    /// The chat API this instance is configured for, before any per-request choice: the brand default,
+    /// overridden by the operator's `settings.chat_api`.
+    fn configured_chat_api(&self, cx: &ProviderCx) -> ChatApi {
+        match cx.setting_str("chat_api") {
+            Some("responses") => ChatApi::Responses,
+            Some("chat_completions") | Some("completions") => ChatApi::Completions,
+            _ => self.brand.chat_api, // absent or unrecognized: keep the brand default.
+        }
+    }
+
+    /// Whether this request can continue a stored response here. Only an instance configured for the
+    /// Responses API is known to serve it (a chat-completions brand may have no `/responses` at all),
+    /// the request must actually go out over that API, and the flavor must keep response state.
+    fn continues_stored_responses(&self, cx: &ProviderCx, chat_api: ChatApi) -> bool {
+        chat_api == ChatApi::Responses
+            && self.configured_chat_api(cx) == ChatApi::Responses
+            && self.brand.responses_flavor.continues_stored_responses()
     }
 
     /// Annotate a live or static catalog using the same capability decision as route metadata.
@@ -987,7 +1010,7 @@ impl OpenAiCompatProvider {
         req: &ChatRequest,
         cx: &ProviderCx,
     ) -> Result<ResponseStream, ModelError> {
-        let url = self.build_url(cx, &req.model);
+        let url = self.build_url(cx, &req.model)?;
         if !cx.use_upstream_streaming(req.stream, self.brand.supports_stream) {
             let body = self.chat_body(req, false);
             let http_req = self.apply_auth(HttpRequest::post(&url).json(body), cx);
@@ -1139,7 +1162,7 @@ impl OpenAiCompatProvider {
     async fn fetch_voices(&self, cx: &ProviderCx) -> Result<Vec<VoiceInfo>, ModelError> {
         const PAGE_LIMIT: u64 = 100;
         const PAGE_CAP: usize = 20;
-        let base = self.url_for(cx, "", "audio/voices");
+        let base = self.url_for(cx, "", "audio/voices")?;
         let mut voices: Vec<VoiceInfo> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut offset = 0u64;
@@ -1348,8 +1371,9 @@ impl OpenAiCompatProvider {
         upstream_id: &str,
     ) -> Result<Value, ModelError> {
         let url = format!(
-            "{}/{upstream_id}{}",
+            "{}/{}{}",
             self.batch_collection(cx),
+            path_segment("batch id", upstream_id)?,
             self.batch_query(cx)
         );
         let req = self.apply_auth(HttpRequest::get(&url), cx);
@@ -1670,6 +1694,7 @@ impl Provider for OpenAiCompatProvider {
     }
 
     async fn chat(&self, req: ChatRequest, cx: &ProviderCx) -> Result<ResponseStream, ModelError> {
+        refuse_shared_state_fields(&req.extra)?;
         if req.messages.iter().flat_map(|m| &m.content).any(|part| {
             matches!(
                 part,
@@ -1707,6 +1732,9 @@ impl Provider for OpenAiCompatProvider {
                 self.brand.name
             )));
         }
+        if !self.continues_stored_responses(cx, chat_api) {
+            refuse_previous_response(self.brand.name, &req)?;
+        }
         match chat_api {
             ChatApi::Completions => self.chat_completions(&req, cx).await,
             // An operator can opt any OpenAI-wire brand into Responses (`settings.chat_api`), but a
@@ -1734,7 +1762,7 @@ impl Provider for OpenAiCompatProvider {
         req: EmbeddingRequest,
         cx: &ProviderCx,
     ) -> Result<EmbeddingResponse, ModelError> {
-        let url = self.url_for(cx, &req.model, "embeddings");
+        let url = self.url_for(cx, &req.model, "embeddings")?;
         let body = embedding_request_to_openai(&req);
         let http_req = self.apply_auth(HttpRequest::post(&url).json(body), cx);
         let value = post_json(&*self.http, http_req).await?;
@@ -1778,7 +1806,7 @@ impl Provider for OpenAiCompatProvider {
                 self.brand.name
             )));
         }
-        let url = self.url_for(cx, &req.model, "rerank");
+        let url = self.url_for(cx, &req.model, "rerank")?;
         let body = rerank_request_to_openai(&req);
         let http_req = self.apply_auth(HttpRequest::post(&url).json(body), cx);
         let value = post_json(&*self.http, http_req).await?;
@@ -1789,7 +1817,7 @@ impl Provider for OpenAiCompatProvider {
     }
 
     async fn speech(&self, req: SpeechRequest, cx: &ProviderCx) -> Result<AudioStream, ModelError> {
-        let url = self.url_for(cx, &req.model, "audio/speech");
+        let url = self.url_for(cx, &req.model, "audio/speech")?;
         let body = speech_request_to_openai(&req);
         let http_req = self.apply_auth(HttpRequest::post(&url).json(body), cx);
         let resp = send_checked(&*self.http, http_req).await?;
@@ -1899,7 +1927,7 @@ impl Provider for OpenAiCompatProvider {
         req: TranscriptionRequest,
         cx: &ProviderCx,
     ) -> Result<TranscriptionResponse, ModelError> {
-        let url = self.url_for(cx, &req.model, "audio/transcriptions");
+        let url = self.url_for(cx, &req.model, "audio/transcriptions")?;
 
         // OpenRouter diverges here: its `/audio/transcriptions` rejects the OpenAI multipart upload and
         // wants a JSON body with the audio base64-encoded under `input_audio`. Honor that exactly
@@ -1973,6 +2001,11 @@ impl Provider for OpenAiCompatProvider {
         cx: &ProviderCx,
     ) -> Result<BatchHandle, ModelError> {
         self.ensure_batch()?;
+        // Batch lines go out over the chat-completions wire, which cannot continue a stored response.
+        for item in &req.items {
+            refuse_shared_state_fields(&item.request.extra)?;
+            refuse_previous_response(self.brand.name, &item.request)?;
+        }
         if req.items.iter().any(|item| item.request.has_input_audio())
             && !self.audio_input_enabled(cx)
         {
@@ -2038,8 +2071,9 @@ impl Provider for OpenAiCompatProvider {
     ) -> Result<BatchHandle, ModelError> {
         self.ensure_batch()?;
         let url = format!(
-            "{}/{upstream_id}/cancel{}",
+            "{}/{}/cancel{}",
             self.batch_collection(cx),
+            path_segment("batch id", upstream_id)?,
             self.batch_query(cx)
         );
         let req = self.apply_auth(HttpRequest::post(&url), cx);
@@ -2069,10 +2103,14 @@ impl Provider for OpenAiCompatProvider {
         // Build one authed GET per file now (sync, no I/O); each is sent lazily inside the stream below.
         let files = self.batch_files(cx);
         let query = self.batch_query(cx);
-        let requests: Vec<HttpRequest> = file_ids
-            .into_iter()
-            .map(|id| self.apply_auth(HttpRequest::get(format!("{files}/{id}/content{query}")), cx))
-            .collect();
+        // The file ids come from the upstream batch object, but they still land in a path: one segment each.
+        let requests = file_ids
+            .iter()
+            .map(|id| {
+                let id = path_segment("file id", id)?;
+                Ok(self.apply_auth(HttpRequest::get(format!("{files}/{id}/content{query}")), cx))
+            })
+            .collect::<Result<Vec<HttpRequest>, ModelError>>()?;
         let http = self.http.clone();
         Ok(Box::pin(async_stream::stream! {
             for req in requests {
@@ -2381,7 +2419,7 @@ mod tests {
             endpoint: Some("https://my-res.openai.azure.com".into()),
             ..Default::default()
         };
-        let url = p.build_url(&cx, "gpt-4o-deploy");
+        let url = p.build_url(&cx, "gpt-4o-deploy").unwrap();
         assert_eq!(
             url,
             "https://my-res.openai.azure.com/openai/deployments/gpt-4o-deploy/chat/completions?api-version=2024-10-21"
@@ -2392,7 +2430,9 @@ mod tests {
     fn standard_url_appends_chat_completions() {
         let p =
             OpenAiCompatProvider::for_kind("groq", &crate::transport::Transports::fake()).unwrap();
-        let url = p.build_url(&ProviderCx::default(), "llama-3.3-70b");
+        let url = p
+            .build_url(&ProviderCx::default(), "llama-3.3-70b")
+            .unwrap();
         assert_eq!(url, "https://api.groq.com/openai/v1/chat/completions");
     }
 
@@ -2615,7 +2655,9 @@ mod tests {
         assert_eq!(brand.batch_flavor, BatchFlavor::Unsupported);
         let p = OpenAiCompatProvider::for_kind("requesty", &crate::transport::Transports::fake())
             .unwrap();
-        let url = p.build_url(&ProviderCx::default(), "openai/gpt-4o");
+        let url = p
+            .build_url(&ProviderCx::default(), "openai/gpt-4o")
+            .unwrap();
         assert_eq!(url, "https://router.requesty.ai/v1/chat/completions");
     }
 
@@ -2625,7 +2667,8 @@ mod tests {
 
         let hf = OpenAiCompatProvider::for_kind("huggingface", &transports).unwrap();
         assert_eq!(
-            hf.build_url(&ProviderCx::default(), "openai/gpt-oss-120b:fastest"),
+            hf.build_url(&ProviderCx::default(), "openai/gpt-oss-120b:fastest")
+                .unwrap(),
             "https://router.huggingface.co/v1/chat/completions"
         );
         assert_eq!(
@@ -2635,7 +2678,9 @@ mod tests {
 
         let deepinfra = OpenAiCompatProvider::for_kind("deepinfra", &transports).unwrap();
         assert_eq!(
-            deepinfra.build_url(&ProviderCx::default(), "meta-llama/Llama-3.3-70B-Instruct"),
+            deepinfra
+                .build_url(&ProviderCx::default(), "meta-llama/Llama-3.3-70B-Instruct")
+                .unwrap(),
             "https://api.deepinfra.com/v1/openai/chat/completions"
         );
         assert_eq!(
@@ -2645,7 +2690,8 @@ mod tests {
 
         let nim = OpenAiCompatProvider::for_kind("nim", &transports).unwrap();
         assert_eq!(
-            nim.build_url(&ProviderCx::default(), "meta/llama-3.1-8b-instruct"),
+            nim.build_url(&ProviderCx::default(), "meta/llama-3.1-8b-instruct")
+                .unwrap(),
             "http://localhost:8000/v1/chat/completions"
         );
         assert_eq!(
@@ -2655,7 +2701,9 @@ mod tests {
 
         let qianfan = OpenAiCompatProvider::for_kind("baidu-qianfan", &transports).unwrap();
         assert_eq!(
-            qianfan.build_url(&ProviderCx::default(), "ernie-4.5-turbo-32k"),
+            qianfan
+                .build_url(&ProviderCx::default(), "ernie-4.5-turbo-32k")
+                .unwrap(),
             "https://qianfan.baidubce.com/v2/chat/completions"
         );
         assert_eq!(
@@ -2689,7 +2737,7 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(
-                p.build_url(&cx, "model"),
+                p.build_url(&cx, "model").unwrap(),
                 format!("{endpoint}/chat/completions"),
                 "{kind}"
             );
@@ -2760,7 +2808,7 @@ mod tests {
         // The /api/paas/v4 base must NOT gain an extra /v1 — chat/completions appends directly.
         let p =
             OpenAiCompatProvider::for_kind("zai", &crate::transport::Transports::fake()).unwrap();
-        let url = p.build_url(&ProviderCx::default(), "glm-4.6");
+        let url = p.build_url(&ProviderCx::default(), "glm-4.6").unwrap();
         assert_eq!(url, "https://api.z.ai/api/paas/v4/chat/completions");
         let models = p.models(&ProviderCx::default()).await.unwrap();
         assert_eq!(models.len(), 24);
@@ -2810,7 +2858,7 @@ mod tests {
         // coding-plan keys serve ONLY at /api/coding/paas/v4. Everything else matches `zai`.
         let p = OpenAiCompatProvider::for_kind("zai-coding", &crate::transport::Transports::fake())
             .unwrap();
-        let url = p.build_url(&ProviderCx::default(), "glm-4.6");
+        let url = p.build_url(&ProviderCx::default(), "glm-4.6").unwrap();
         assert_eq!(url, "https://api.z.ai/api/coding/paas/v4/chat/completions");
         let brand = Brand::for_kind("zai-coding").unwrap();
         assert_eq!(brand.max_tokens_field, "max_tokens");
@@ -2848,7 +2896,9 @@ mod tests {
         let p =
             OpenAiCompatProvider::for_kind("kimi-coding", &crate::transport::Transports::fake())
                 .unwrap();
-        let url = p.build_url(&ProviderCx::default(), "kimi-for-coding");
+        let url = p
+            .build_url(&ProviderCx::default(), "kimi-for-coding")
+            .unwrap();
         assert_eq!(url, "https://api.kimi.com/coding/v1/chat/completions");
         let brand = Brand::for_kind("kimi-coding").unwrap();
         assert_eq!(brand.max_tokens_field, "max_completion_tokens");
@@ -2891,7 +2941,7 @@ mod tests {
         }
         let p = OpenAiCompatProvider::for_kind("minimax", &crate::transport::Transports::fake())
             .unwrap();
-        let url = p.build_url(&ProviderCx::default(), "MiniMax-M3");
+        let url = p.build_url(&ProviderCx::default(), "MiniMax-M3").unwrap();
         assert_eq!(url, "https://api.minimax.io/v1/chat/completions");
         let payg = p.models(&ProviderCx::default()).await.unwrap();
         assert_eq!(payg.len(), 8);
@@ -2942,7 +2992,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            p.build_url(&legacy, "sonar"),
+            p.build_url(&legacy, "sonar").unwrap(),
             "https://api.perplexity.ai/chat/completions"
         );
     }
@@ -3111,6 +3161,7 @@ mod tests {
                 tools: vec![],
                 tool_choice: None,
                 thinking: None,
+                previous_response: None,
                 extra: Default::default(),
             },
         };
@@ -3170,6 +3221,7 @@ mod tests {
             tools: vec![],
             tool_choice: None,
             thinking: None,
+            previous_response: None,
             extra: Default::default(),
         }
     }
@@ -3415,8 +3467,7 @@ mod tests {
 
         // Stateful continuation must not be sent to Chat Completions, even when an operator pinned it.
         let mut req = chat_req("gpt-5");
-        req.extra
-            .insert("previous_response_id".into(), json!("resp_previous"));
+        req.previous_response = Some("resp_previous".into());
         assert_eq!(
             openai.effective_chat_api(&cx_with_chat_api("chat_completions"), &req),
             ChatApi::Responses
@@ -3557,6 +3608,7 @@ mod tests {
             tools: vec![],
             tool_choice: None,
             thinking,
+            previous_response: None,
             extra: Default::default(),
         }
     }
@@ -3697,6 +3749,113 @@ mod tests {
         assert!(matches!(
             mm.envelope_error(&json!({ "base_resp": { "status_code": 1004, "status_msg": "x" } })),
             Some(ModelError::Upstream { status: 401, .. })
+        ));
+    }
+
+    /// A provider over a fake upstream that records every URL it is sent and answers `body`.
+    fn recording(body: Value) -> (OpenAiCompatProvider, Arc<std::sync::Mutex<Vec<String>>>) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let http = crate::fake::FakeHttpTransport::new(move |req| {
+            log.lock().unwrap().push(req.url.clone());
+            Ok(crate::fake::FakeResponse::ok_json(&body))
+        });
+        let transports = Transports {
+            http: Arc::new(http),
+            realtime: Arc::new(crate::fake::FakeRealtimeTransport::scripted(Vec::new())),
+        };
+        (
+            OpenAiCompatProvider::for_kind("openai", &transports).unwrap(),
+            seen,
+        )
+    }
+
+    #[test]
+    fn azure_deployment_stays_one_path_segment() {
+        let p =
+            OpenAiCompatProvider::for_kind("azure-openai", &crate::transport::Transports::fake())
+                .unwrap();
+        let cx = ProviderCx {
+            endpoint: Some("https://my-res.openai.azure.com".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            p.build_url(&cx, "gpt-4o-deploy").unwrap(),
+            "https://my-res.openai.azure.com/openai/deployments/gpt-4o-deploy/chat/completions?api-version=2024-10-21"
+        );
+        assert_eq!(
+            p.url_for(&cx, "other/../../files?x#", "embeddings").unwrap(),
+            "https://my-res.openai.azure.com/openai/deployments/other%2F..%2F..%2Ffiles%3Fx%23/embeddings?api-version=2024-10-21"
+        );
+        for bad in ["..", ".", "", "d\x1f"] {
+            assert!(matches!(
+                p.build_url(&cx, bad),
+                Err(ModelError::InvalidRequest(_))
+            ));
+        }
+        // Standard brands carry the model in the body, never the path.
+        let groq =
+            OpenAiCompatProvider::for_kind("groq", &crate::transport::Transports::fake()).unwrap();
+        assert_eq!(
+            groq.build_url(&ProviderCx::default(), "a/../b").unwrap(),
+            "https://api.groq.com/openai/v1/chat/completions"
+        );
+    }
+
+    #[tokio::test]
+    async fn forged_batch_id_cannot_leave_the_batches_collection() {
+        let (p, seen) = recording(json!({
+            "id": "batch_abc",
+            "status": "completed",
+            "output_file_id": "file-out"
+        }));
+        let cx = ProviderCx::default();
+        p.batch_retrieve("batch_abc", &cx).await.unwrap();
+        // The reported attack, minus the control byte the core's id decoding would carry.
+        p.batch_retrieve("../organization/admin_api_keys?limit=100#", &cx)
+            .await
+            .unwrap();
+        p.batch_cancel("batch_abc", &cx).await.unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                "https://api.openai.com/v1/batches/batch_abc",
+                "https://api.openai.com/v1/batches/..%2Forganization%2Fadmin_api_keys%3Flimit%3D100%23",
+                "https://api.openai.com/v1/batches/batch_abc/cancel",
+            ]
+        );
+        for bad in [
+            "..",
+            ".",
+            "",
+            "oai\x1f../organization/admin_api_keys?limit=100#",
+        ] {
+            assert!(matches!(
+                p.batch_retrieve(bad, &cx).await,
+                Err(ModelError::InvalidRequest(_))
+            ));
+            assert!(matches!(
+                p.batch_cancel(bad, &cx).await,
+                Err(ModelError::InvalidRequest(_))
+            ));
+            assert!(matches!(
+                p.batch_results(bad, &cx).await,
+                Err(ModelError::InvalidRequest(_))
+            ));
+        }
+        assert_eq!(seen.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn upstream_file_ids_are_one_path_segment_too() {
+        let (p, _) = recording(json!({
+            "id": "batch_abc",
+            "status": "completed",
+            "output_file_id": ".."
+        }));
+        assert!(matches!(
+            p.batch_results("batch_abc", &ProviderCx::default()).await,
+            Err(ModelError::InvalidRequest(_))
         ));
     }
 }

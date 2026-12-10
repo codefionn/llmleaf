@@ -25,10 +25,10 @@ database_url = "sqlite://llmleaf-web.db?mode=rwc"
 # --- Machine control endpoints (what the core pulls/pushes) ---------------------------------------
 [control]
 # Shared bearer token the core presents as `Authorization: Bearer <token>` on /llmleaf/keys,
-# /llmleaf/verdicts, /llmleaf/usage — and for web-terminal access. With no token configured (or an
-# unresolvable env:/file: indirection) these endpoints are DISABLED (503) and the web terminal
-# requires an operator session. Only local development should set:
-# allow_unauthenticated = true   # DEV ONLY: open the control endpoints and terminal without a token
+# /llmleaf/verdicts, /llmleaf/usage. It does NOT open the web terminal, which always needs an operator
+# session. With no token configured (or an unresolvable env:/file: indirection) these endpoints are
+# DISABLED (503). Only local development should set:
+# allow_unauthenticated = true   # DEV ONLY: open the control endpoints and terminal without credentials
 token = "env:LLMLEAF_CONTROL_TOKEN"
 
 # --- The core's read-only admin surface (for the dashboard's Core page) ---------------------------
@@ -58,6 +58,7 @@ secure_cookie = true
 # redirect_url = "https://llmleaf-web.example.com/auth/oidc/callback"  # must match the IdP registration
 # scopes = ["openid", "email", "profile"]
 # allowed_subjects = ["alice@example.com", "ops-team"]        # empty => any IdP-authenticated user
+#   matched against the `sub`, and the `email` only when the IdP sends email_verified = true
 
 # --- Automated limiter (optional; the canonical bolt-on) ------------------------------------------
 # A background loop turns pushed usage into verdicts (suspensions) the core then pulls. It only ever

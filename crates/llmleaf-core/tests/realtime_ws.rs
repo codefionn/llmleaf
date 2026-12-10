@@ -256,6 +256,40 @@ async fn text_turn_over_bridge_with_header_auth() {
     assert_eq!(delta["sequence_number"], 1);
 }
 
+/// The handshake authorizes `?model=` for the key; a later `session.update` naming another model
+/// must not switch the bridge to it (that turn would skip the key's allow-list).
+#[tokio::test]
+async fn bridge_refuses_session_update_that_switches_model() {
+    let (addr, _events) = start_server().await;
+    let url = format!("ws://{addr}/v1/realtime?model=echo-rt");
+    let mut req = url.as_str().into_client_request().unwrap();
+    req.headers_mut().insert(
+        "authorization",
+        format!("Bearer {}", token()).parse().unwrap(),
+    );
+    let (mut ws, _resp) = connect_async(req).await.expect("connect");
+    assert_eq!(recv_json(&mut ws).await["type"], "session.created");
+
+    send_json(
+        &mut ws,
+        json!({ "type": "session.update", "session": { "type": "realtime", "model": "some-other-model" } }),
+    )
+    .await;
+    let refused = recv_json(&mut ws).await;
+    assert_eq!(refused["type"], "error");
+    assert_eq!(refused["error"]["code"], "model_change_not_allowed");
+
+    // Naming the same model is a no-op update, not an error.
+    send_json(
+        &mut ws,
+        json!({ "type": "session.update", "session": { "type": "realtime", "model": "echo-rt" } }),
+    )
+    .await;
+    let updated = recv_json(&mut ws).await;
+    assert_eq!(updated["type"], "session.updated");
+    assert_eq!(updated["session"]["model"], "echo-rt");
+}
+
 #[tokio::test]
 async fn audio_output_request_is_rejected_on_bridge() {
     let (addr, _events) = start_server().await;
@@ -400,6 +434,9 @@ enum RtMode {
     SleepThenFail,
     /// Emit one server frame, THEN fail — a committed (mid-session) failure that must NOT fall back.
     FrameThenFail,
+    /// Emit one server frame (committing the session), then record every client text frame the
+    /// proxy forwards until the consumer closes.
+    RecordInbound,
 }
 
 /// A mock provider that advertises native realtime with configurable behavior, and a normal `chat()`
@@ -408,6 +445,7 @@ enum RtMode {
 struct MockRealtime {
     mode: RtMode,
     chats: Arc<Mutex<Vec<ChatRequest>>>,
+    inbound: Arc<Mutex<Vec<String>>>,
 }
 
 #[async_trait]
@@ -423,10 +461,22 @@ impl Provider for MockRealtime {
     async fn realtime(
         &self,
         _params: RealtimeParams,
-        peer: RealtimePeer,
+        mut peer: RealtimePeer,
         _cx: &ProviderCx,
     ) -> Result<(), ModelError> {
         match self.mode {
+            RtMode::RecordInbound => {
+                let frame = json!({ "type": "session.created", "session": {} }).to_string();
+                let _ = peer.outbound.send(RealtimeWire::Text(frame)).await;
+                while let Some(wire) = peer.inbound.recv().await {
+                    match wire {
+                        RealtimeWire::Text(t) => self.inbound.lock().unwrap().push(t),
+                        RealtimeWire::Close => break,
+                        RealtimeWire::Binary(_) => {}
+                    }
+                }
+                Ok(())
+            }
             RtMode::FailImmediately => Err(ModelError::Unavailable("native realtime down".into())),
             RtMode::SleepThenFail => {
                 let (tx, rx) = tokio::sync::oneshot::channel();
@@ -488,13 +538,28 @@ impl Provider for MockRealtime {
 /// Boot the router with a native-realtime mock in the given mode; returns its address, the event bus,
 /// and the shared capture of the chat requests the bridge served.
 async fn start_native(mode: RtMode) -> (SocketAddr, EventBus, Arc<Mutex<Vec<ChatRequest>>>) {
+    let (addr, events, chats, _inbound) = start_native_recording(mode).await;
+    (addr, events, chats)
+}
+
+#[allow(clippy::type_complexity)]
+async fn start_native_recording(
+    mode: RtMode,
+) -> (
+    SocketAddr,
+    EventBus,
+    Arc<Mutex<Vec<ChatRequest>>>,
+    Arc<Mutex<Vec<String>>>,
+) {
     let chats = Arc::new(Mutex::new(Vec::new()));
+    let inbound = Arc::new(Mutex::new(Vec::new()));
     let mut registry = ProviderRegistry::new();
     registry.register(
         "mockrt",
         Arc::new(MockRealtime {
             mode,
             chats: chats.clone(),
+            inbound: inbound.clone(),
         }),
     );
     let config = Config::from_toml_str(NATIVE_CONFIG).unwrap();
@@ -511,7 +576,51 @@ async fn start_native(mode: RtMode) -> (SocketAddr, EventBus, Arc<Mutex<Vec<Chat
         });
     });
     let addr = addr_rx.await.unwrap();
-    (addr, events, chats)
+    (addr, events, chats, inbound)
+}
+
+/// The native proxy forwards client frames verbatim, so it must itself stop a `session.update` that
+/// switches the model the handshake authorized; same-model updates still pass through.
+#[tokio::test]
+async fn native_proxy_does_not_forward_a_model_switch() {
+    let (addr, _events, _chats, inbound) = start_native_recording(RtMode::RecordInbound).await;
+    let url = format!("ws://{addr}/v1/realtime?model=mock-rt");
+    let mut req = url.as_str().into_client_request().unwrap();
+    req.headers_mut().insert(
+        "authorization",
+        format!("Bearer {}", token()).parse().unwrap(),
+    );
+    let (mut ws, _resp) = connect_async(req).await.expect("connect");
+    assert_eq!(recv_json(&mut ws).await["type"], "session.created");
+
+    send_json(
+        &mut ws,
+        json!({ "type": "session.update", "session": { "model": "forbidden-model" } }),
+    )
+    .await;
+    let refused = recv_json(&mut ws).await;
+    assert_eq!(refused["error"]["code"], "model_change_not_allowed");
+
+    send_json(
+        &mut ws,
+        json!({ "type": "session.update", "session": { "model": "mock-rt", "instructions": "ok" } }),
+    )
+    .await;
+    // Give the proxy a moment to hand the frame to the provider.
+    for _ in 0..50 {
+        if !inbound.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let seen = inbound.lock().unwrap().clone();
+    assert_eq!(
+        seen.len(),
+        1,
+        "only the same-model update reaches upstream: {seen:?}"
+    );
+    assert!(seen[0].contains("\"instructions\":\"ok\""));
+    assert!(!seen.iter().any(|f| f.contains("forbidden-model")));
 }
 
 #[tokio::test]

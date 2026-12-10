@@ -44,14 +44,16 @@ use llmleaf_model::{
     BatchSpec, BatchStatus, ChatRequest, ContentPart, FinishReason, Message, Modality, ModelError,
     ModelInfo, ResponseStream, Role, StreamChunk, Thinking, ToolCallDelta, ToolChoice, Usage,
 };
-use llmleaf_provider::{OAuthDefaults, OAuthRequestFormat, Provider, ProviderCx};
+use llmleaf_provider::{
+    refuse_previous_response, OAuthDefaults, OAuthRequestFormat, Provider, ProviderCx,
+};
 use serde_json::{json, Map, Value};
 
 use std::sync::Arc;
 
 use crate::batch::jsonl_result_stream;
 use crate::http::{json_sse_to_stream, post_json, send_checked};
-use crate::transport::{HttpRequest, HttpTransport, Transports};
+use crate::transport::{path_segment, HttpRequest, HttpTransport, Transports};
 
 const DEFAULT_ENDPOINT: &str = "https://api.anthropic.com";
 const DEFAULT_VERSION: &str = "2023-06-01";
@@ -310,7 +312,11 @@ impl Provider for AnthropicProvider {
         upstream_id: &str,
         cx: &ProviderCx,
     ) -> Result<BatchHandle, ModelError> {
-        let url = format!("{}/v1/messages/batches/{upstream_id}", self.endpoint(cx));
+        let url = format!(
+            "{}/v1/messages/batches/{}",
+            self.endpoint(cx),
+            path_segment("batch id", upstream_id)?
+        );
         let req = self.auth(HttpRequest::get(&url), cx);
         let value = post_json(&*self.http, req).await?;
         Ok(anthropic_batch_to_handle(&value))
@@ -322,8 +328,9 @@ impl Provider for AnthropicProvider {
         cx: &ProviderCx,
     ) -> Result<BatchHandle, ModelError> {
         let url = format!(
-            "{}/v1/messages/batches/{upstream_id}/cancel",
-            self.endpoint(cx)
+            "{}/v1/messages/batches/{}/cancel",
+            self.endpoint(cx),
+            path_segment("batch id", upstream_id)?
         );
         let req = self.auth(HttpRequest::post(&url), cx);
         let value = post_json(&*self.http, req).await?;
@@ -338,8 +345,9 @@ impl Provider for AnthropicProvider {
         cx: &ProviderCx,
     ) -> Result<BatchResultStream, ModelError> {
         let url = format!(
-            "{}/v1/messages/batches/{upstream_id}/results",
-            self.endpoint(cx)
+            "{}/v1/messages/batches/{}/results",
+            self.endpoint(cx),
+            path_segment("batch id", upstream_id)?
         );
         let req = self.auth(HttpRequest::get(&url), cx);
         let resp = send_checked(&*self.http, req).await?;
@@ -675,9 +683,10 @@ fn foreign_reasoning(extra: &Map<String, Value>) -> ForeignReasoning {
 }
 
 /// Refuse what the Messages API cannot do at all, before any request goes out, so the router can try
-/// another provider: `store: true` and `previous_response_id` need a Responses upstream that keeps
-/// response state, and `n > 1` asks for several choices where Anthropic returns one.
+/// another provider: a continued response (canonical or a raw `previous_response_id`) and
+/// `store: true` need a Responses upstream that keeps response state, and `n > 1` asks for several choices where Anthropic returns one.
 fn validate_foreign_fields(req: &ChatRequest) -> Result<(), ModelError> {
+    refuse_previous_response("anthropic", req)?;
     if req.extra.get("store") == Some(&Value::Bool(true))
         || req
             .extra
@@ -1631,6 +1640,7 @@ mod tests {
             tools,
             tool_choice: None,
             thinking: None,
+            previous_response: None,
             extra: Default::default(),
         }
     }
@@ -1784,6 +1794,13 @@ mod tests {
             validate_foreign_fields(&req),
             Err(ModelError::Unsupported(_))
         ));
+        req.extra = Default::default();
+        req.previous_response = Some("resp_1".into());
+        assert!(matches!(
+            validate_foreign_fields(&req),
+            Err(ModelError::Unsupported(_))
+        ));
+        req.previous_response = None;
         req.extra = extra(json!({ "n": 2 }));
         assert!(matches!(
             validate_foreign_fields(&req),
@@ -1893,6 +1910,7 @@ mod tests {
             tools: vec![],
             tool_choice: None,
             thinking: None,
+            previous_response: None,
             extra: Default::default(),
         };
         let wire = request_to_anthropic(&req, None);
@@ -2708,5 +2726,55 @@ mod tests {
         // System stays a bare string; nothing anywhere is stamped with cache_control.
         assert_eq!(wire["system"], "sys");
         assert!(!wire.to_string().contains("cache_control"));
+    }
+
+    /// A provider over a fake upstream that records every URL it is sent and answers `body`.
+    fn recording(body: Value) -> (AnthropicProvider, Arc<std::sync::Mutex<Vec<String>>>) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let http = crate::fake::FakeHttpTransport::new(move |req| {
+            log.lock().unwrap().push(req.url.clone());
+            Ok(crate::fake::FakeResponse::ok_json(&body))
+        });
+        let transports = Transports {
+            http: Arc::new(http),
+            realtime: Arc::new(crate::fake::FakeRealtimeTransport::scripted(Vec::new())),
+        };
+        (AnthropicProvider::new(&transports), seen)
+    }
+
+    #[tokio::test]
+    async fn batch_ids_stay_inside_the_batches_collection() {
+        let (p, seen) =
+            recording(json!({ "id": "msgbatch_1", "processing_status": "in_progress" }));
+        let cx = ProviderCx::default();
+        p.batch_retrieve("msgbatch_1", &cx).await.unwrap();
+        p.batch_cancel("msgbatch_1", &cx).await.unwrap();
+        p.batch_retrieve("../../v1/organizations/api_keys?limit=100#", &cx)
+            .await
+            .unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                "https://api.anthropic.com/v1/messages/batches/msgbatch_1",
+                "https://api.anthropic.com/v1/messages/batches/msgbatch_1/cancel",
+                "https://api.anthropic.com/v1/messages/batches/..%2F..%2Fv1%2Forganizations%2Fapi_keys%3Flimit%3D100%23",
+            ]
+        );
+        for bad in ["..", ".", "", "ant\x1f../x"] {
+            assert!(matches!(
+                p.batch_retrieve(bad, &cx).await,
+                Err(ModelError::InvalidRequest(_))
+            ));
+            assert!(matches!(
+                p.batch_cancel(bad, &cx).await,
+                Err(ModelError::InvalidRequest(_))
+            ));
+            assert!(matches!(
+                p.batch_results(bad, &cx).await,
+                Err(ModelError::InvalidRequest(_))
+            ));
+        }
+        assert_eq!(seen.lock().unwrap().len(), 3);
     }
 }

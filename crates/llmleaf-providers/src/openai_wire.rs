@@ -126,6 +126,12 @@ pub fn request_to_openai_with(
             obj.entry(k.clone()).or_insert_with(|| v.clone());
         }
     }
+    // The canonical cap went out under `max_tokens_field`; the consumer's spelling of the other alias
+    // must not ride along through `extra`, or upstream sees two caps with different values and may
+    // honor the larger one.
+    if req.max_tokens.is_some() {
+        strip_cap_aliases(&mut obj, max_tokens_field);
+    }
     obj.insert("stream".into(), json!(stream));
     if stream {
         // Ask upstream to report usage in a terminal SSE frame so the canonical stream still carries
@@ -142,6 +148,58 @@ pub fn request_to_openai_with(
     // consumer streamed and sent one: OpenAI rejects it ("Only set this when you set `stream: true`"),
     // and the gateway re-streams the collected response itself.
     Value::Object(obj)
+}
+
+/// Refuse, before any request body is built, pass-through fields that would let an OpenAI-shaped
+/// upstream act outside what the core authorized for the calling key:
+///   - a non-null `models`: an upstream-side fallback list lets the upstream serve a model the key's
+///     allow-list never saw (some routers fall back on any error of the primary, including a
+///     moderation refusal the caller can provoke). Fallbacks belong in an llmleaf route;
+///   - a non-null raw `previous_response_id`: a continuation must arrive as the canonical
+///     [`ChatRequest::previous_response`], so the core's owner check has run on it;
+///   - a non-null `conversation`: upstream conversation objects live under the provider credential,
+///     which every tenant shares, and llmleaf creates none for a consumer, so any id a consumer can
+///     name belongs to the operator or another tenant.
+///
+/// Each is a [`ModelError::InvalidRequest`]: a client error that no other route should be tried with
+/// and that never counts against the provider's health. Every provider that merges `extra` into an
+/// OpenAI-shaped body calls this first.
+pub fn refuse_shared_state_fields(extra: &Map<String, Value>) -> Result<(), ModelError> {
+    let set = |key: &str| extra.get(key).is_some_and(|v| !v.is_null());
+    if set("models") {
+        return Err(ModelError::InvalidRequest(
+            "`models` (an upstream fallback list) is not supported through llmleaf; configure \
+             fallbacks as an llmleaf route instead"
+                .into(),
+        ));
+    }
+    if set("previous_response_id") {
+        return Err(ModelError::InvalidRequest(
+            "`previous_response_id` is accepted only on the Responses surface (POST /v1/responses)"
+                .into(),
+        ));
+    }
+    if set("conversation") {
+        return Err(ModelError::InvalidRequest(
+            "`conversation` is not supported through llmleaf; continue with previous_response_id"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The output-cap spellings of the OpenAI chat and Responses wires.
+pub(crate) const CAP_ALIASES: [&str; 3] =
+    ["max_tokens", "max_completion_tokens", "max_output_tokens"];
+
+/// Remove every output-cap alias except `keep`, the field the canonical `max_tokens` was written to.
+/// Call only when the canonical cap is set: then the cap is defined once, by the mapping.
+pub(crate) fn strip_cap_aliases(obj: &mut Map<String, Value>, keep: &str) {
+    for alias in CAP_ALIASES {
+        if alias != keep {
+            obj.remove(alias);
+        }
+    }
 }
 
 /// Map the canonical thinking ladder onto OpenAI's `reasoning_effort`. OpenAI exposes only
@@ -1948,6 +2006,7 @@ mod tests {
             tools: vec![],
             tool_choice: Some(ToolChoice::Required),
             thinking: None,
+            previous_response: None,
             extra: Default::default(),
         };
         // Default brand field name.
@@ -1995,6 +2054,7 @@ mod tests {
             tools: vec![],
             tool_choice: None,
             thinking: None,
+            previous_response: None,
             extra: Default::default(),
         };
         let wire = request_to_openai(&req, "max_completion_tokens", false);
@@ -2022,6 +2082,28 @@ mod tests {
             .is_none());
     }
 
+    #[test]
+    fn shared_state_fields_are_refused_and_null_is_unset() {
+        // Moved from the core: the OpenAI-wire extension owns these field names now.
+        for (key, value) in [
+            ("models", json!(["anthropic/claude-opus-4.1"])),
+            ("previous_response_id", json!("resp_raw")),
+            ("conversation", json!({ "id": "conv_x" })),
+        ] {
+            let mut extra = Map::new();
+            extra.insert(key.into(), value);
+            assert!(
+                matches!(
+                    refuse_shared_state_fields(&extra),
+                    Err(ModelError::InvalidRequest(_))
+                ),
+                "{key}"
+            );
+            extra.insert(key.into(), Value::Null);
+            assert!(refuse_shared_state_fields(&extra).is_ok(), "{key}: null");
+        }
+    }
+
     fn sample_req() -> ChatRequest {
         ChatRequest {
             model: "gpt-4o".into(),
@@ -2034,6 +2116,7 @@ mod tests {
             tools: vec![],
             tool_choice: None,
             thinking: None,
+            previous_response: None,
             extra: Default::default(),
         }
     }
@@ -2427,5 +2510,29 @@ mod tests {
         assert_eq!(out.usage.completion_tokens, 30);
         assert_eq!(out.usage.total_tokens, 113);
         assert_eq!(out.usage.cost_usd, Some(0.000508)); // relayed verbatim, never computed
+    }
+
+    #[test]
+    fn the_canonical_cap_is_the_only_cap_on_the_wire() {
+        let mut req = sample_req(); // canonical max_tokens = 16
+        req.extra
+            .insert("max_completion_tokens".into(), json!(100_000));
+        req.extra.insert("max_output_tokens".into(), json!(100_000));
+        let wire = request_to_openai(&req, "max_tokens", false);
+        assert_eq!(wire["max_tokens"], 16);
+        assert!(wire.get("max_completion_tokens").is_none());
+        assert!(wire.get("max_output_tokens").is_none());
+
+        req.extra.clear();
+        req.extra.insert("max_tokens".into(), json!(100_000));
+        let wire = request_to_openai(&req, "max_completion_tokens", false);
+        assert_eq!(wire["max_completion_tokens"], 16);
+        assert!(wire.get("max_tokens").is_none());
+
+        // With no canonical cap, the consumer's own field rides through untouched.
+        req.max_tokens = None;
+        let wire = request_to_openai(&req, "max_completion_tokens", false);
+        assert_eq!(wire["max_tokens"], 100_000);
+        assert!(wire.get("max_completion_tokens").is_none());
     }
 }

@@ -108,6 +108,11 @@ pub struct IdentityInput {
 /// under a lock.
 struct KeySnapshot {
     keys: HashMap<KeyId, KeyState>,
+    /// Verdicts from the limits pull whose id is not a roster key: identities authenticated outside
+    /// the key store (JWT callers, `oauth:<claim>`). Replaced wholesale by every verdict install, so it
+    /// holds at most what the limiter last sent; carried unchanged across identity installs. Behind an
+    /// `Arc` so an identity swap shares it instead of copying it.
+    external: Arc<HashMap<KeyId, Verdict>>,
     /// Bumped only when the *identity* layer is replaced (hashes may have rotated). A verdict-only swap
     /// keeps it, so the warm-path fast check (see [`KeyStore::authorize`]) stays valid across verdict
     /// refreshes while still reading the new verdict live.
@@ -157,6 +162,7 @@ impl KeyStore {
         KeyStore {
             snapshot: RwLock::new(Arc::new(KeySnapshot {
                 keys: map,
+                external: Arc::default(),
                 identity_gen: 0,
             })),
             verified: RwLock::new(HashMap::new()),
@@ -255,8 +261,9 @@ impl KeyStore {
     /// The same integrity rules as config load apply ([`crate::config::Config::from_toml_str`]):
     /// display ids (`name` if set, else the key id) must be unique — model scoping and the signed
     /// batch-id owner binding address keys by display id — and ids/names must carry no control bytes
-    /// (the batch-id wire format splits fields on `0x1f`). Entries that violate either rule are
-    /// dropped with a warning (first entry wins), never silently aliased.
+    /// (the batch-id wire format splits fields on `0x1f`) and no `:` (reserved: the bearer splits on
+    /// it, and JWT identities are `oauth:<claim>`, which a static display id must never alias). Entries
+    /// that violate a rule are dropped with a warning (first entry wins), never silently aliased.
     pub fn install_identities(&self, roster: Vec<IdentityInput>) {
         let mut guard = self.snapshot.write().unwrap();
         let prev = &guard.keys;
@@ -267,6 +274,12 @@ impl KeyStore {
             if has_control_bytes(&k.id) || k.name.as_deref().is_some_and(has_control_bytes) {
                 tracing::warn!(
                     id = %k.id, "identity pull entry contains control bytes; dropping it"
+                );
+                continue;
+            }
+            if k.id.contains(':') || k.name.as_deref().is_some_and(|n| n.contains(':')) {
+                tracing::warn!(
+                    id = %k.id, "identity pull entry id/name contains ':' (reserved); dropping it"
                 );
                 continue;
             }
@@ -299,13 +312,21 @@ impl KeyStore {
             .write()
             .unwrap()
             .retain(|_t, e| keys.contains_key(&e.id));
-        *guard = Arc::new(KeySnapshot { keys, identity_gen });
+        let external = guard.external.clone();
+        *guard = Arc::new(KeySnapshot {
+            keys,
+            external,
+            identity_gen,
+        });
     }
 
     /// Install a freshly pulled verdict overlay, replacing every key's verdict (a key absent from
-    /// `verdicts` gets the default empty verdict — no restriction). Identities are untouched, so the
-    /// identity generation is preserved and the warm cache stays valid; the new verdict is read live.
-    /// Called only by the control plane's refresher, never on the hot path.
+    /// `verdicts` gets the default empty verdict — no restriction). Verdicts whose id is not a roster
+    /// key are kept as the *external* overlay, enforced on identities authenticated outside the store
+    /// (JWT callers, keyed `oauth:<claim>`) via [`Self::enforce_external`]; it too is replaced
+    /// wholesale. Identities are untouched, so the identity generation is preserved and the warm cache
+    /// stays valid; the new verdict is read live. Called only by the control plane's refresher, never
+    /// on the hot path.
     pub fn install_verdicts(&self, mut verdicts: HashMap<KeyId, Verdict>) {
         let mut guard = self.snapshot.write().unwrap();
         let mut keys = guard.keys.clone();
@@ -313,7 +334,60 @@ impl KeyStore {
             state.verdict = verdicts.remove(id).unwrap_or_default();
         }
         let identity_gen = guard.identity_gen;
-        *guard = Arc::new(KeySnapshot { keys, identity_gen });
+        *guard = Arc::new(KeySnapshot {
+            keys,
+            external: Arc::new(verdicts),
+            identity_gen,
+        });
+    }
+
+    /// Apply the external verdict overlay to an identity authenticated outside the roster (a JWT
+    /// caller, `id` = `oauth:<claim>`), with [`enforce`]'s precedence: blocked ▸ suspended ▸ base
+    /// allow-list ▸ verdict allow-list. `base_permits` is the identity's own grant for `model` (its
+    /// roles), standing in the config allow-list's slot; it is ignored when `model` is `None`
+    /// (identity-only surfaces gate on blocked/suspended alone). An id with no verdict is unrestricted
+    /// beyond its base. Hot path: one read lock and one map lookup by `&str`, no allocation.
+    pub fn enforce_external(
+        &self,
+        id: &str,
+        model: Option<&str>,
+        base_permits: bool,
+        now: u64,
+    ) -> Result<(), AuthError> {
+        let snap = self.snapshot.read().unwrap();
+        let verdict = snap.external.get(id);
+        if let Some(v) = verdict {
+            verdict_gate(v, now)?;
+        }
+        if let Some(model) = model {
+            if !base_permits {
+                return Err(AuthError::ModelNotAllowed);
+            }
+            if let Some(allowed) = verdict.and_then(|v| v.allowed_models.as_ref()) {
+                if !allow_set_permits(allowed, model) {
+                    return Err(AuthError::ModelNotAllowed);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The model scope of an external identity (see [`Self::enforce_external`]): `base` is the
+    /// identity's own allow-list (`None` ⇒ every routed model), layered with the external verdict's
+    /// `allowed_models` exactly as [`Self::model_scope`] layers a key's config and verdict. `None` ⇒
+    /// unrestricted.
+    pub fn external_scope(&self, id: &str, base: Option<HashSet<String>>) -> Option<ModelScope> {
+        let verdict = self
+            .snapshot
+            .read()
+            .unwrap()
+            .external
+            .get(id)
+            .and_then(|v| v.allowed_models.clone());
+        match (base, verdict) {
+            (None, None) => None,
+            (config, verdict) => Some(ModelScope { config, verdict }),
+        }
     }
 
     /// The effective model scope of a key, or `None` when the key is unrestricted (or unknown).
@@ -408,6 +482,13 @@ pub(crate) fn allow_set_permits(set: &HashSet<String>, model: &str) -> bool {
             .any(|p| p.contains('*') && wildcard_match(p, model))
 }
 
+/// Whether `value` matches an allow-list style `pattern`: an exact string, or a `*` wildcard pattern
+/// (each `*` matches any run of characters). Exported so sidecar crates (the intercept hook's
+/// `keys`/`models` filters) scope with the same rule as key allow-lists.
+pub fn pattern_matches(pattern: &str, value: &str) -> bool {
+    pattern == value || (pattern.contains('*') && wildcard_match(pattern, value))
+}
+
 /// Match `model` against `pattern`, where each `*` matches any (possibly empty) run of characters
 /// and everything else matches literally — `"gpt-*"`, `"openrouter/openai/*"`, `"*-mini"`.
 /// Iterative two-pointer glob with single-star backtracking: allocation-free (principle 1), and
@@ -444,14 +525,7 @@ fn wildcard_match(pattern: &str, model: &str) -> bool {
 /// verdict allow-list ▸ allowed. Allow-list entries may be `*` wildcard patterns
 /// ([`allow_set_permits`]). A lookup and comparisons only — no arithmetic (principle 5).
 fn enforce(state: &KeyState, id: &str, model: Option<&str>, now: u64) -> Result<KeyId, AuthError> {
-    if state.verdict.blocked {
-        return Err(AuthError::Blocked);
-    }
-    if let Some(until) = state.verdict.suspended_until {
-        if now < until {
-            return Err(AuthError::Suspended { until });
-        }
-    }
+    verdict_gate(&state.verdict, now)?;
     // Model gating applies only when the surface carries a model. The batch retrieve/cancel/results
     // surfaces route by an opaque id and carry no model (`None`), so they are gated on identity +
     // blocked/suspended only — there is nothing to check a model allow-list against.
@@ -470,6 +544,20 @@ fn enforce(state: &KeyState, id: &str, model: Option<&str>, now: u64) -> Result<
         }
     }
     Ok(state.display_id(id))
+}
+
+/// The identity half of a verdict, shared by [`enforce`] and [`KeyStore::enforce_external`]: blocked ▸
+/// suspended (while `now < suspended_until`, a comparison).
+fn verdict_gate(verdict: &Verdict, now: u64) -> Result<(), AuthError> {
+    if verdict.blocked {
+        return Err(AuthError::Blocked);
+    }
+    if let Some(until) = verdict.suspended_until {
+        if now < until {
+            return Err(AuthError::Suspended { until });
+        }
+    }
+    Ok(())
 }
 
 /// Split a decoded `key-id:password` on its first `:`. `None` if there is no colon or either half is
@@ -961,6 +1049,133 @@ mod tests {
         assert_eq!(
             s.authorize(TOK_NARROW, "gpt-4o", 0),
             Ok("narrow-team".into())
+        );
+    }
+
+    #[test]
+    fn external_verdicts_apply_to_non_roster_identities() {
+        // A verdict for an id outside the roster (a JWT caller) is kept and enforced via
+        // enforce_external with enforce()'s precedence; roster keys are unaffected.
+        let s = store();
+        let mut v = HashMap::new();
+        v.insert(
+            "oauth:blocked".to_string(),
+            Verdict {
+                blocked: true,
+                ..Default::default()
+            },
+        );
+        v.insert(
+            "oauth:susp".to_string(),
+            Verdict {
+                suspended_until: Some(100),
+                ..Default::default()
+            },
+        );
+        v.insert(
+            "oauth:narrow".to_string(),
+            Verdict {
+                allowed_models: Some(HashSet::from(["gpt-*".to_string()])),
+                ..Default::default()
+            },
+        );
+        s.install_verdicts(v);
+
+        // Blocked wins over a model the roles do not grant (same precedence as enforce()).
+        assert_eq!(
+            s.enforce_external("oauth:blocked", Some("gpt-4o"), false, 0),
+            Err(AuthError::Blocked)
+        );
+        assert_eq!(
+            s.enforce_external("oauth:blocked", None, true, 0),
+            Err(AuthError::Blocked)
+        );
+        assert_eq!(
+            s.enforce_external("oauth:susp", None, true, 50),
+            Err(AuthError::Suspended { until: 100 })
+        );
+        assert_eq!(s.enforce_external("oauth:susp", None, true, 100), Ok(()));
+        assert_eq!(
+            s.enforce_external("oauth:narrow", Some("gpt-4o"), true, 0),
+            Ok(())
+        );
+        assert_eq!(
+            s.enforce_external("oauth:narrow", Some("o3-mini"), true, 0),
+            Err(AuthError::ModelNotAllowed)
+        );
+        // Roles that do not grant the model still deny, verdict or not.
+        assert_eq!(
+            s.enforce_external("oauth:nobody", Some("gpt-4o"), false, 0),
+            Err(AuthError::ModelNotAllowed)
+        );
+        assert_eq!(
+            s.enforce_external("oauth:nobody", Some("gpt-4o"), true, 0),
+            Ok(())
+        );
+
+        // Listing scope layers the base with the external verdict.
+        assert_eq!(s.external_scope("oauth:nobody", None), None);
+        let scope = s.external_scope("oauth:narrow", None).unwrap();
+        assert!(scope.permits("gpt-4o") && !scope.permits("o3-mini"));
+        let scope = s
+            .external_scope(
+                "oauth:narrow",
+                Some(HashSet::from(["gpt-4o-mini".to_string()])),
+            )
+            .unwrap();
+        assert!(scope.permits("gpt-4o-mini") && !scope.permits("gpt-4o"));
+
+        // The overlay survives an identity install, and is replaced wholesale by the next verdicts.
+        s.install_identities(vec![ident("open", BCRYPT_S3CRET, None)]);
+        assert_eq!(
+            s.enforce_external("oauth:blocked", None, true, 0),
+            Err(AuthError::Blocked)
+        );
+        s.install_verdicts(HashMap::new());
+        assert_eq!(s.enforce_external("oauth:blocked", None, true, 0), Ok(()));
+        // Roster keys never land in the external overlay.
+        s.install_verdicts(verdicts(
+            "open",
+            Verdict {
+                blocked: true,
+                ..Default::default()
+            },
+        ));
+        assert_eq!(s.enforce_external("open", None, true, 0), Ok(()));
+        assert_eq!(
+            s.authorize(&tok_open(), "gpt-4o", 0),
+            Err(AuthError::Blocked)
+        );
+    }
+
+    #[test]
+    fn identity_pull_drops_entries_with_colon() {
+        // A name like "oauth:alice" would alias the JWT identity of sub = alice.
+        let s = store();
+        s.install_identities(vec![
+            IdentityInput {
+                id: "evil".into(),
+                pw_hash: BCRYPT_S3CRET.into(),
+                name: Some("oauth:alice".into()),
+                allowed_models: None,
+            },
+            IdentityInput {
+                id: "x:y".into(),
+                pw_hash: BCRYPT_S3CRET.into(),
+                name: None,
+                allowed_models: None,
+            },
+            ident("open", BCRYPT_S3CRET, None),
+        ]);
+        let ids: Vec<KeyId> = s.snapshot().into_iter().map(|k| k.key_id).collect();
+        assert_eq!(ids, vec!["open".to_string()]);
+        assert_eq!(
+            s.authorize(&b64("evil:s3cret"), "gpt-4o", 0),
+            Err(AuthError::Unknown)
+        );
+        assert_eq!(
+            s.authorize(&tok_open(), "gpt-4o", 0),
+            Ok("open-team".into())
         );
     }
 

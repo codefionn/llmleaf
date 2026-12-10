@@ -175,6 +175,62 @@ pub fn decode_batch(
     }
 }
 
+/// Prefix on an owner-bound *response* id (the continuation token a consumer hands back as
+/// [`llmleaf_model::ChatRequest::previous_response`]).
+const RESPONSE_PREFIX: &str = "resp_";
+/// Domain label mixed into a response-id tag, so a batch token's signed payload can never be replayed
+/// as a response token (the two layouts would otherwise share the `… \x1f owner \x1f tag` tail).
+const RESPONSE_DOMAIN: &[u8] = b"llmleaf-response-id\x1f";
+
+/// Encode an owner-bound response id: `resp_<base64url(upstream \x1f owner \x1f tag16)>`.
+///
+/// Stateful continuation (`ChatRequest::previous_response`) reaches the upstream's response store
+/// under the provider's shared credential, where every tenant's stored responses live side by side.
+/// Handing a consumer the raw upstream id would let any other key that learns it continue (and so
+/// read) that conversation. The signed form binds the id to the key that created it;
+/// [`decode_response`] refuses it for anyone else. Only produced when ids are signed (`[server].batch_id_secret`).
+pub fn encode_response(upstream_id: &str, owner: &str, signer: &BatchIdSigner) -> String {
+    let mut head = Vec::with_capacity(upstream_id.len() + 1 + owner.len());
+    head.extend_from_slice(upstream_id.as_bytes());
+    head.push(SEP);
+    head.extend_from_slice(owner.as_bytes());
+    let tag = signer.tag(&response_message(&head));
+    let mut payload = Vec::with_capacity(head.len() + 1 + TAG_LEN);
+    payload.extend_from_slice(&head);
+    payload.push(SEP);
+    payload.extend_from_slice(&tag);
+    format!("{RESPONSE_PREFIX}{}", URL_SAFE_NO_PAD.encode(&payload))
+}
+
+/// Decode an owner-bound response id into `(upstream_id, owner)`, verifying its tag. Any token that is
+/// not a valid signed response id (a raw upstream id, a batch id, a tampered token) is `Malformed`.
+pub fn decode_response(
+    token: &str,
+    signer: &BatchIdSigner,
+) -> Result<(String, String), BatchIdError> {
+    let bytes = decode_payload(RESPONSE_PREFIX, token)?;
+    if bytes.len() < TAG_LEN + 1 || bytes[bytes.len() - TAG_LEN - 1] != SEP {
+        return Err(BatchIdError::Malformed);
+    }
+    let (head, tag) = bytes.split_at(bytes.len() - TAG_LEN);
+    let head = &head[..head.len() - 1];
+    if !signer.verify(&response_message(head), tag) {
+        return Err(BatchIdError::Malformed);
+    }
+    let (upstream, owner) = rsplit_once(head)?;
+    if upstream.is_empty() {
+        return Err(BatchIdError::Malformed);
+    }
+    Ok((utf8(upstream)?, utf8(owner)?))
+}
+
+fn response_message(head: &[u8]) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(RESPONSE_DOMAIN.len() + head.len());
+    msg.extend_from_slice(RESPONSE_DOMAIN);
+    msg.extend_from_slice(head);
+    msg
+}
+
 /// Encode a file id: `file_<base64url(provider \x1f upstream)>`.
 pub fn encode_file(provider: &str, upstream_id: &str) -> String {
     encode_with(FILE_PREFIX, provider, upstream_id)
@@ -253,6 +309,26 @@ mod tests {
 
     fn signer() -> BatchIdSigner {
         BatchIdSigner::new("test-secret")
+    }
+
+    #[test]
+    fn response_id_round_trip_binds_owner() {
+        let s = signer();
+        let token = encode_response("resp_upstream123", "team-a", &s);
+        assert!(token.starts_with("resp_"));
+        assert_eq!(
+            decode_response(&token, &s).unwrap(),
+            ("resp_upstream123".to_string(), "team-a".to_string())
+        );
+        // Raw upstream ids, tampered tokens, other secrets and batch tokens are all refused.
+        assert!(decode_response("resp_upstream123", &s).is_err());
+        let mut tampered = token.clone();
+        tampered.push('A');
+        assert!(decode_response(&tampered, &s).is_err());
+        assert!(decode_response(&token, &BatchIdSigner::new("other-secret")).is_err());
+        let batch = encode_batch("p", "resp_upstream123", "team-a", Some(&s));
+        let as_resp = format!("resp_{}", batch.strip_prefix("batch_").unwrap());
+        assert!(decode_response(&as_resp, &s).is_err());
     }
 
     #[test]

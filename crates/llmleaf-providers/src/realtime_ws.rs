@@ -154,7 +154,7 @@ pub(crate) fn build_ws_url(endpoint: &str, model: &str) -> String {
     };
     format!(
         "{ws_base}/realtime?model={}",
-        crate::llmleaf::encode_component(model)
+        crate::transport::percent_encode(model)
     )
 }
 

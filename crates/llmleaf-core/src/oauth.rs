@@ -6,6 +6,15 @@
 //! so the rest of the pipeline (engine, events, accounting) never learns which scheme authenticated a
 //! request; an OAuth identity flows as the same log-safe `KeyId`.
 //!
+//! ## Identity namespace
+//!
+//! A JWT identity is `"oauth:" + <identity_claim value>` ([`IDENTITY_PREFIX`]), never the raw claim.
+//! Static key ids and names cannot contain `:` (rejected at config load and identity install), so a
+//! token whose `sub` is `"team-a"` can never alias the static key `team-a`: not its signed batches, not
+//! its usage attribution, not its verdict, not its `key_params` upstream identity. Everything that
+//! addresses a JWT caller (limiter verdict ids, `[[providers.oauth.key_params]].keys`, usage events)
+//! uses the prefixed form.
+//!
 //! ## What lives here vs. in the control plane (principle 2)
 //!
 //! The core is HTTP-client-free. This module does **crypto only**: it verifies a JWT signature against
@@ -32,7 +41,17 @@ use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
 use serde_json::Value;
 
 use crate::config::OAuthConfig;
-use crate::keys::{AuthError, KeyId};
+use crate::keys::{has_control_bytes, AuthError, KeyId};
+
+/// Prefix of every JWT-derived [`KeyId`]. Static key ids/names carry no `:`, so the two identity
+/// namespaces cannot collide (see the module docs).
+pub const IDENTITY_PREFIX: &str = "oauth:";
+
+/// Whether a bearer is JWT-shaped (three dot-separated segments) and so belongs to the OAuth verifier
+/// rather than the static key store. Allocation-free: a byte count.
+pub fn is_jwt_shaped(token: &str) -> bool {
+    token.bytes().filter(|&b| b == b'.').count() == 2
+}
 
 /// Bound on the proven-token cache. Unlike the key store (one valid token per key), distinct JWTs are
 /// unbounded, so the cache is strictly capped: once full, a batch of entries is evicted on insert
@@ -74,8 +93,9 @@ pub trait TokenIntrospector: Send + Sync {
 /// An atomically-swappable set of ready-to-use decoding keys, keyed by `kid`. Built once from the
 /// inline config JWKS (the base) and replaced wholesale by the JWKS pull — never mutated in place.
 struct JwksSnapshot {
-    /// `kid` → decoding key. A key with no `kid` is stored under the empty string and used as the
-    /// fallback when a token header carries no `kid` (or when the set holds exactly one key).
+    /// `kid` → decoding key. A key with no `kid` is stored under the empty string. A token whose header
+    /// names a `kid` is verified against exactly that key; only a token with *no* `kid` falls back to
+    /// the kid-less key, or to the sole key when the set holds exactly one.
     keys: HashMap<String, DecodingKey>,
 }
 
@@ -84,7 +104,8 @@ struct JwksSnapshot {
 struct VerifiedEntry {
     key_id: KeyId,
     allowed: AllowSet,
-    /// Token expiry (unix seconds). The entry is dead once `now >= exp` — a comparison, not a clock.
+    /// Token expiry plus the configured leeway (unix seconds). The entry is dead once `now >= exp` — a
+    /// comparison, not a clock.
     exp: u64,
     /// While `now < introspect_ok_until` the last `active` introspection is trusted; `0` ⇒ introspection
     /// disabled (the entry then rests purely on `exp`).
@@ -139,6 +160,9 @@ impl OAuthVerifier {
         validation.set_issuer(&[&cfg.issuer]);
         validation.set_audience(&cfg.audience);
         validation.validate_nbf = true;
+        // jsonwebtoken defaults to 60 s of clock-skew leeway on `exp`/`nbf`; use the configured value
+        // (default 0) so an expired token is not honored for an extra minute unless the operator opts in.
+        validation.leeway = cfg.leeway_secs;
         // A token must carry the claims we validate; otherwise it could omit `aud`/`iss` to dodge the
         // checks. `exp` is required by default — we add issuer and audience.
         validation.set_required_spec_claims(&["exp", "iss", "aud"]);
@@ -197,22 +221,30 @@ impl OAuthVerifier {
     /// Every failure collapses to [`AuthError::Unknown`] (no oracle) except a model the token's roles do
     /// not grant, which is [`AuthError::ModelNotAllowed`].
     pub async fn authorize(&self, token: &str, model: &str, now: u64) -> Result<KeyId, AuthError> {
-        self.authorize_inner(token, Some(model), now).await
+        match self.authenticate(token, Some(model), now).await? {
+            (id, true) => Ok(id),
+            (_, false) => Err(AuthError::ModelNotAllowed),
+        }
     }
 
     /// Identity-only counterpart, mirroring [`KeyStore::authorize_identity`]: prove the JWT is valid and
     /// live without gating on any model. For the batch retrieve/cancel/results surfaces, which route by
     /// an opaque id and carry no model.
     pub async fn authorize_identity(&self, token: &str, now: u64) -> Result<KeyId, AuthError> {
-        self.authorize_inner(token, None, now).await
+        self.authenticate(token, None, now).await.map(|(id, _)| id)
     }
 
-    async fn authorize_inner(
+    /// Prove the token and report, separately, whether its roles grant `model` (`true` when `model`
+    /// is `None`). Splitting the two lets the server apply the limiter verdict for this identity with
+    /// the key store's precedence (blocked ▸ suspended ▸ base allow-list ▸ verdict allow-list): a
+    /// blocked caller hears `Blocked`, not `ModelNotAllowed`. Every authentication failure is
+    /// [`AuthError::Unknown`].
+    pub async fn authenticate(
         &self,
         token: &str,
         model: Option<&str>,
         now: u64,
-    ) -> Result<KeyId, AuthError> {
+    ) -> Result<(KeyId, bool), AuthError> {
         // Warm path.
         {
             let verified = self.verified.read().unwrap();
@@ -221,11 +253,8 @@ impl OAuthVerifier {
                     let introspection_fresh =
                         self.introspect_ttl.is_none() || now < entry.introspect_ok_until;
                     if introspection_fresh {
-                        return if model.is_none_or(|m| entry.allowed.permits(m)) {
-                            Ok(entry.key_id.clone())
-                        } else {
-                            Err(AuthError::ModelNotAllowed)
-                        };
+                        let permitted = model.is_none_or(|m| entry.allowed.permits(m));
+                        return Ok((entry.key_id.clone(), permitted));
                     }
                     // Else: token still unexpired but introspection cache is stale — fall through to
                     // re-introspect (the signature need not be re-checked, but keep it simple and
@@ -237,29 +266,35 @@ impl OAuthVerifier {
         // Cold path: verify the signature against the current JWKS snapshot.
         let snap = self.jwks.read().unwrap().clone();
         let header = decode_header(token).map_err(|_| AuthError::Unknown)?;
-        let kid = header.kid.unwrap_or_default();
-        let key = snap
-            .keys
-            .get(&kid)
-            .or_else(|| {
+        // A named `kid` must match exactly: falling back to the sole key for an unknown `kid` would
+        // accept a token minted for a different (e.g. rotated-out or foreign) key id.
+        let key = match header.kid.as_deref() {
+            Some(kid) => snap.keys.get(kid),
+            None => snap.keys.get("").or_else(|| {
                 (snap.keys.len() == 1)
                     .then(|| snap.keys.values().next())
                     .flatten()
-            })
-            .ok_or(AuthError::Unknown)?;
+            }),
+        }
+        .ok_or(AuthError::Unknown)?;
 
         let data = decode::<Value>(token, key, &self.validation).map_err(|_| AuthError::Unknown)?;
         let claims = data.claims;
 
-        let key_id = claims
+        // The identity is namespaced (`oauth:<claim>`) so it can never alias a static key. An empty
+        // claim, or one with control bytes (the signed batch-id format splits on 0x1f), is refused.
+        let claim = claims
             .get(&self.identity_claim)
             .and_then(|v| v.as_str())
-            .ok_or(AuthError::Unknown)?
-            .to_string();
+            .filter(|s| !s.is_empty() && !has_control_bytes(s))
+            .ok_or(AuthError::Unknown)?;
+        let key_id = format!("{IDENTITY_PREFIX}{claim}");
+        // Keep the cached entry alive exactly as long as `decode` would accept the token (exp + leeway).
         let exp = claims
             .get("exp")
             .and_then(|v| v.as_u64())
-            .ok_or(AuthError::Unknown)?;
+            .ok_or(AuthError::Unknown)?
+            .saturating_add(self.validation.leeway);
         let allowed = self.allowed_models(&claims);
 
         // Liveness (RFC 7662), fail-closed: an inactive token, or an introspector that errors or was
@@ -312,10 +347,27 @@ impl OAuthVerifier {
             );
         }
 
-        if model.is_none_or(|m| allowed.permits(m)) {
-            Ok(key_id)
-        } else {
-            Err(AuthError::ModelNotAllowed)
+        let permitted = model.is_none_or(|m| allowed.permits(m));
+        Ok((key_id, permitted))
+    }
+
+    /// The model allow-list a proven token's roles grant, for scoping `GET /v1/models`: `None` ⇒ every
+    /// routed model (a role mapped to `"*"`), `Some(set)` ⇒ only models the set permits (entries may be
+    /// `*` patterns). Reads the verified cache the preceding [`Self::authorize_identity`] filled; a
+    /// token not (or no longer) cached scopes to nothing (fail closed). Off the chat hot path: the
+    /// clone is paid only by the listing surface.
+    pub fn model_scope(&self, token: &str, now: u64) -> Option<HashSet<String>> {
+        let verified = self.verified.read().unwrap();
+        match verified.get(token).filter(|e| now < e.exp) {
+            Some(VerifiedEntry {
+                allowed: AllowSet::All,
+                ..
+            }) => None,
+            Some(VerifiedEntry {
+                allowed: AllowSet::Only(set),
+                ..
+            }) => Some(set.clone()),
+            None => Some(HashSet::new()),
         }
     }
 
@@ -449,6 +501,7 @@ ojjQDhJdmvFlgMzpZBqBxg==
             timeout_ms: 2000,
             on_error: crate::config::OnError::Deny,
             introspection: None,
+            leeway_secs: 0,
         };
         OAuthVerifier::from_config(&cfg).expect("verifier builds")
     }
@@ -478,11 +531,11 @@ ojjQDhJdmvFlgMzpZBqBxg==
         let t = good(json!(["power"]));
         assert_eq!(
             v.authorize(&t, "gpt-4o", now()).await,
-            Ok("user-123".to_string())
+            Ok("oauth:user-123".to_string())
         );
         assert_eq!(
             v.authorize(&t, "claude-opus-4", now()).await,
-            Ok("user-123".to_string())
+            Ok("oauth:user-123".to_string())
         );
     }
 
@@ -503,7 +556,7 @@ ojjQDhJdmvFlgMzpZBqBxg==
         let t = good(json!(["admin"]));
         assert_eq!(
             v.authorize(&t, "anything-at-all", now()).await,
-            Ok("user-123".to_string())
+            Ok("oauth:user-123".to_string())
         );
     }
 
@@ -513,7 +566,7 @@ ojjQDhJdmvFlgMzpZBqBxg==
         let t = good(json!(["router"]));
         assert_eq!(
             v.authorize(&t, "openrouter/openai/gpt-4o", now()).await,
-            Ok("user-123".to_string())
+            Ok("oauth:user-123".to_string())
         );
         assert_eq!(
             v.authorize(&t, "openrouter/mistral/large", now()).await,
@@ -537,11 +590,11 @@ ojjQDhJdmvFlgMzpZBqBxg==
         let t = good(json!(["power", "basic"]));
         assert_eq!(
             v.authorize(&t, "gpt-4o", now()).await,
-            Ok("user-123".to_string())
+            Ok("oauth:user-123".to_string())
         );
         assert_eq!(
             v.authorize(&t, "gpt-4o-mini", now()).await,
-            Ok("user-123".to_string())
+            Ok("oauth:user-123".to_string())
         );
     }
 
@@ -599,12 +652,12 @@ ojjQDhJdmvFlgMzpZBqBxg==
         let t = good(json!(["power"]));
         assert_eq!(
             v.authorize(&t, "gpt-4o", now()).await,
-            Ok("user-123".to_string())
+            Ok("oauth:user-123".to_string())
         );
         // Second call hits the verified cache (no re-decode); same answers.
         assert_eq!(
             v.authorize(&t, "gpt-4o", now()).await,
-            Ok("user-123".to_string())
+            Ok("oauth:user-123".to_string())
         );
         assert_eq!(
             v.authorize(&t, "gpt-4o-mini", now()).await,
@@ -654,6 +707,7 @@ ojjQDhJdmvFlgMzpZBqBxg==
                 cache_ttl_secs: 30,
                 timeout_ms: 2000,
             }),
+            leeway_secs: 0,
         };
         let v = OAuthVerifier::from_config(&cfg).unwrap();
         let t = good(json!(["admin"]));
@@ -725,6 +779,10 @@ ojjQDhJdmvFlgMzpZBqBxg==
     const STATIC_TOKEN: &str = "bG9jYWw6czNjcmV0";
 
     fn oauth_router() -> axum::Router {
+        crate::server::build_router(oauth_state())
+    }
+
+    fn oauth_state() -> crate::server::AppState {
         // Inline JWKS in config (config-operable, no control plane), role `admin → *`, plus a static key
         // alongside — both schemes mounted on one router.
         let toml = format!(
@@ -735,6 +793,10 @@ ojjQDhJdmvFlgMzpZBqBxg==
 
             [[routes]]
             model = "gpt-4o"
+            targets = [{{ provider = "mock" }}]
+
+            [[routes]]
+            model = "gpt-4o-mini"
             targets = [{{ provider = "mock" }}]
 
             [[keys]]
@@ -748,6 +810,7 @@ ojjQDhJdmvFlgMzpZBqBxg==
 
             [oauth.role_models]
             admin = ["*"]
+            basic = ["gpt-4o-mini"]
 
             [[oauth.jwks.keys]]
             kty = "RSA"
@@ -761,8 +824,7 @@ ojjQDhJdmvFlgMzpZBqBxg==
         let config = crate::config::Config::from_toml_str(&toml).unwrap();
         let mut registry = ProviderRegistry::new();
         registry.register("mock", Arc::new(OneLineProvider));
-        let state = crate::server::build_state(&config, Arc::new(registry)).unwrap();
-        crate::server::build_router(state)
+        crate::server::build_state(&config, Arc::new(registry)).unwrap()
     }
 
     fn chat_req(bearer: &str) -> Request<Body> {
@@ -828,13 +890,244 @@ ojjQDhJdmvFlgMzpZBqBxg==
                 cache_ttl_secs: 30,
                 timeout_ms: 2000,
             }),
+            leeway_secs: 0,
         };
         let v = OAuthVerifier::from_config(&cfg).unwrap();
         v.install_introspector(Arc::new(StubIntrospector { active: true }));
         let t = good(json!(["admin"]));
         assert_eq!(
             v.authorize(&t, "gpt-4o", now()).await,
-            Ok("user-123".to_string())
+            Ok("oauth:user-123".to_string())
+        );
+    }
+
+    // --- Security regressions ---
+
+    /// Mint a token with an explicit header `kid` and full claims.
+    fn mint(kid: Option<&str>, claims: Value) -> String {
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = kid.map(str::to_string);
+        let key = EncodingKey::from_rsa_pem(PRIV_PEM.as_bytes()).expect("priv key");
+        encode(&header, &claims, &key).expect("encode")
+    }
+
+    fn claims_with(sub: Value, exp: i64) -> Value {
+        json!({
+            "sub": sub,
+            "aud": "llmleaf",
+            "iss": "https://idp.test/",
+            "exp": exp,
+            "roles": ["admin"],
+        })
+    }
+
+    #[tokio::test]
+    async fn identity_is_namespaced_and_bad_claims_are_refused() {
+        let v = verifier();
+        let exp = now() as i64 + 3600;
+        // `sub = "local"` must not become the static key id "local".
+        let t = mint(Some(KID), claims_with(json!("local"), exp));
+        assert_eq!(
+            v.authorize(&t, "gpt-4o", now()).await,
+            Ok("oauth:local".into())
+        );
+        // Empty, control-byte, and non-string identities are refused outright.
+        for sub in [json!(""), json!("a\u{1f}b"), json!("a\nb"), json!(42)] {
+            let t = mint(Some(KID), claims_with(sub.clone(), exp));
+            assert_eq!(
+                v.authorize(&t, "gpt-4o", now()).await,
+                Err(AuthError::Unknown),
+                "sub={sub}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_kid_does_not_fall_back_to_the_single_key() {
+        let v = verifier();
+        let exp = now() as i64 + 3600;
+        let bogus = mint(Some("bogus"), claims_with(json!("u"), exp));
+        assert_eq!(
+            v.authorize(&bogus, "gpt-4o", now()).await,
+            Err(AuthError::Unknown)
+        );
+        // No kid at all: the sole key is still the fallback.
+        let none = mint(None, claims_with(json!("u"), exp));
+        assert_eq!(
+            v.authorize(&none, "gpt-4o", now()).await,
+            Ok("oauth:u".into())
+        );
+        // The matching kid works.
+        let named = mint(Some(KID), claims_with(json!("u"), exp));
+        assert_eq!(
+            v.authorize(&named, "gpt-4o", now()).await,
+            Ok("oauth:u".into())
+        );
+    }
+
+    fn verifier_with_leeway(leeway_secs: u64) -> OAuthVerifier {
+        let cfg = OAuthConfig {
+            issuer: "https://idp.test/".into(),
+            audience: vec!["llmleaf".into()],
+            jwks_uri: None,
+            jwks: Some(jwks()),
+            algorithms: vec!["RS256".into()],
+            identity_claim: "sub".into(),
+            roles_claim: "roles".into(),
+            role_models: HashMap::from([("admin".into(), vec!["*".into()])]),
+            jwks_refresh_secs: 3600,
+            timeout_ms: 2000,
+            on_error: crate::config::OnError::Deny,
+            introspection: None,
+            leeway_secs,
+        };
+        OAuthVerifier::from_config(&cfg).unwrap()
+    }
+
+    #[tokio::test]
+    async fn leeway_defaults_to_zero_and_is_configurable() {
+        // Expired 30 s ago: inside jsonwebtoken's old 60 s default, so this used to pass.
+        let t = mint(Some(KID), claims_with(json!("u"), now() as i64 - 30));
+        assert_eq!(
+            verifier_with_leeway(0).authorize(&t, "gpt-4o", now()).await,
+            Err(AuthError::Unknown)
+        );
+        let lenient = verifier_with_leeway(120);
+        assert_eq!(
+            lenient.authorize(&t, "gpt-4o", now()).await,
+            Ok("oauth:u".into())
+        );
+        // The warm path honors the same window (cached exp includes the leeway).
+        assert_eq!(
+            lenient.authorize(&t, "gpt-4o", now()).await,
+            Ok("oauth:u".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn model_scope_reflects_roles_and_fails_closed_when_uncached() {
+        let v = verifier();
+        let basic = good(json!(["basic"]));
+        let admin = good(json!(["admin"]));
+        // Not yet proven: nothing.
+        assert_eq!(v.model_scope(&basic, now()), Some(HashSet::new()));
+        v.authorize_identity(&basic, now()).await.unwrap();
+        v.authorize_identity(&admin, now()).await.unwrap();
+        assert_eq!(
+            v.model_scope(&basic, now()),
+            Some(HashSet::from(["gpt-4o-mini".to_string()]))
+        );
+        assert_eq!(v.model_scope(&admin, now()), None);
+    }
+
+    fn get_models(bearer: &str) -> Request<Body> {
+        Request::builder()
+            .method("GET")
+            .uri("/v1/models")
+            .header("authorization", format!("Bearer {bearer}"))
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    async fn listed_ids(resp: axum::response::Response) -> Vec<String> {
+        use http_body_util::BodyExt;
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        v["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn models_listing_is_scoped_by_jwt_roles() {
+        let app = oauth_router();
+        let resp = app
+            .clone()
+            .oneshot(get_models(&good(json!(["basic"]))))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(listed_ids(resp).await, vec!["gpt-4o-mini".to_string()]);
+
+        let resp = app
+            .clone()
+            .oneshot(get_models(&good(json!(["admin"]))))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let ids = listed_ids(resp).await;
+        assert!(ids.contains(&"gpt-4o".to_string()) && ids.contains(&"gpt-4o-mini".to_string()));
+    }
+
+    #[tokio::test]
+    async fn limiter_verdicts_apply_to_jwt_identities() {
+        let state = oauth_state();
+        let keys = state.keys.clone();
+        let app = crate::server::build_router(state);
+        let jwt = good(json!(["admin"]));
+        assert_eq!(
+            app.clone().oneshot(chat_req(&jwt)).await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        // A verdict keyed by the namespaced id narrows, then blocks, the JWT caller (warm cache too).
+        keys.install_verdicts(HashMap::from([(
+            "oauth:user-123".to_string(),
+            crate::keys::Verdict {
+                allowed_models: Some(HashSet::from(["gpt-4o-mini".to_string()])),
+                ..Default::default()
+            },
+        )]));
+        assert_eq!(
+            app.clone().oneshot(chat_req(&jwt)).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        let resp = app.clone().oneshot(get_models(&jwt)).await.unwrap();
+        assert_eq!(listed_ids(resp).await, vec!["gpt-4o-mini".to_string()]);
+
+        keys.install_verdicts(HashMap::from([(
+            "oauth:user-123".to_string(),
+            crate::keys::Verdict {
+                blocked: true,
+                ..Default::default()
+            },
+        )]));
+        assert_ne!(
+            app.clone().oneshot(chat_req(&jwt)).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_ne!(
+            app.clone()
+                .oneshot(get_models(&jwt))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        // A verdict for the bare claim value (or a static key) does not touch the JWT caller.
+        keys.install_verdicts(HashMap::from([(
+            "user-123".to_string(),
+            crate::keys::Verdict {
+                blocked: true,
+                ..Default::default()
+            },
+        )]));
+        assert_eq!(
+            app.clone().oneshot(chat_req(&jwt)).await.unwrap().status(),
+            StatusCode::OK
+        );
+        // The static key still works.
+        assert_eq!(
+            app.clone()
+                .oneshot(chat_req(STATIC_TOKEN))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
         );
     }
 }

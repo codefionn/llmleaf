@@ -576,6 +576,39 @@ pub fn token_from_subprotocols(protocols: &str) -> Option<String> {
 }
 
 /// A top-level Realtime `error` frame.
+/// The `session.model` an inbound client `session.update` frame asks for, if it names one. Used by the
+/// native realtime proxy, which forwards client frames verbatim: a session is authorized for the model
+/// named at the handshake, so a frame that switches it must be stopped at the edge. A cheap substring
+/// prefilter keeps the large `input_audio_buffer.append` frames from being parsed. A non-string
+/// `model` is returned as its JSON text, so it never equals an authorized id and is refused too.
+pub fn session_update_model(text: &str) -> Option<String> {
+    if !text.contains("session.update") {
+        return None;
+    }
+    let v: Value = serde_json::from_str(text).ok()?;
+    if v.get("type").and_then(Value::as_str) != Some("session.update") {
+        return None;
+    }
+    let model = v.get("session")?.get("model")?;
+    Some(match model.as_str() {
+        Some(s) => s.to_owned(),
+        None => model.to_string(),
+    })
+}
+
+/// The error a realtime session answers when a `session.update` tries to switch the model. Model
+/// access is authorized once, at the handshake (`?model=`); switching mid-session would skip the key's
+/// allow-list, so the client must reconnect with the other model instead.
+pub fn model_change_refused(current: &str) -> Value {
+    error_frame(
+        "model_change_not_allowed",
+        &format!(
+            "this session is authorized for model '{current}'; reconnect with ?model=<id> to use \
+             another model"
+        ),
+    )
+}
+
 pub fn error_frame(code: &str, message: &str) -> Value {
     json!({ "type": "error", "error": { "type": "invalid_request_error", "code": code, "message": message } })
 }
@@ -611,6 +644,23 @@ pub fn usage_from_server_frame(text: &str) -> Option<Usage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_update_model_is_detected_only_on_session_updates() {
+        let upd = r#"{"type":"session.update","session":{"type":"realtime","model":"expensive"}}"#;
+        assert_eq!(session_update_model(upd).as_deref(), Some("expensive"));
+        let odd = r#"{"type":"session.update","session":{"model":{"id":"x"}}}"#;
+        assert_eq!(session_update_model(odd).as_deref(), Some(r#"{"id":"x"}"#));
+        assert_eq!(
+            session_update_model(r#"{"type":"session.update","session":{}}"#),
+            None
+        );
+        // Another event that merely mentions the name is not a session update.
+        let item =
+            r#"{"type":"conversation.item.create","item":{"content":"session.update model"}}"#;
+        assert_eq!(session_update_model(item), None);
+        assert_eq!(session_update_model("not json session.update"), None);
+    }
 
     #[test]
     fn parses_text_session_update() {

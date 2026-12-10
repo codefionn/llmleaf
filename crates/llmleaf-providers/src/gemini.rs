@@ -28,8 +28,12 @@
 //! - **Other consumer fields.** Gemini rejects unknown request fields (`400 Invalid JSON payload
 //!   received. Unknown name`), so the consumer-dialect fields in [`MAPPED_EXTRA`] are mapped onto
 //!   `generationConfig` and those in [`DROPPED_EXTRA`], which have no Gemini meaning, are consumed
-//!   here. Everything else in `extra` (Gemini-native fields such as `safetySettings` or
-//!   `cachedContent`) is forwarded verbatim, and a native `generationConfig` wins key by key.
+//!   here. Everything else in `extra` (Gemini-native fields such as `safetySettings`) is forwarded
+//!   verbatim, and a native `generationConfig` wins key by key.
+//! - **Cached contents.** A consumer `cachedContent` (or `cached_content`) is refused with a
+//!   [`ModelError::InvalidRequest`], never forwarded. llmleaf creates no cached contents for consumers, so
+//!   the only names one could carry belong to the operator or to other tenants under the same
+//!   upstream credential.
 
 use async_trait::async_trait;
 use futures::stream;
@@ -39,13 +43,15 @@ use llmleaf_model::{
     EmbeddingResponse, FinishReason, Message, Modality, ModelError, ModelInfo, ResponseStream,
     Role, StreamChunk, Thinking, ToolCall, ToolCallDelta, ToolChoice, ToolDef, Usage,
 };
-use llmleaf_provider::{OAuthClientAuth, OAuthDefaults, Provider, ProviderCx};
+use llmleaf_provider::{
+    refuse_previous_response, OAuthClientAuth, OAuthDefaults, Provider, ProviderCx,
+};
 use serde_json::{json, Map, Value};
 
 use std::sync::Arc;
 
 use crate::http::{json_sse_to_stream, post_json, send_checked};
-use crate::transport::{HttpRequest, HttpTransport, Transports};
+use crate::transport::{path_segment, percent_encode, HttpRequest, HttpTransport, Transports};
 
 const DEFAULT_ENDPOINT: &str = "https://generativelanguage.googleapis.com/v1beta";
 
@@ -126,7 +132,7 @@ impl Provider for GeminiProvider {
             if let Some(tok) = &page_token {
                 // Page tokens are opaque and may hold `+`, `/` or `=`; unescaped they corrupt the query.
                 url.push_str("&pageToken=");
-                url.push_str(&query_escape(tok));
+                url.push_str(&percent_encode(tok));
             }
             let req = self.auth(HttpRequest::get(&url), cx);
             let value = post_json(&*self.http, req).await?;
@@ -154,7 +160,10 @@ impl Provider for GeminiProvider {
         } else {
             "generateContent"
         };
-        let url = format!("{endpoint}/models/{}:{method}", req.model);
+        let url = format!(
+            "{endpoint}/models/{}:{method}",
+            path_segment("model id", &req.model)?
+        );
         let body = request_to_gemini(&req);
 
         let http_req = self.auth(HttpRequest::post(&url).json(body), cx);
@@ -182,7 +191,10 @@ impl Provider for GeminiProvider {
             .trim_end_matches('/');
         // batchEmbedContents embeds every input in a single round-trip; the per-request `model` field
         // is mandatory and must carry the `models/` prefix even though it repeats the path's model.
-        let url = format!("{endpoint}/models/{}:batchEmbedContents", req.model);
+        let url = format!(
+            "{endpoint}/models/{}:batchEmbedContents",
+            path_segment("model id", &req.model)?
+        );
         // `taskType` (RETRIEVAL_DOCUMENT, RETRIEVAL_QUERY, SEMANTIC_SIMILARITY, …) is optional but
         // materially changes embedding quality for Gemini embedding models. Operator-configurable, like
         // Cohere's `input_type`; omitted when unset so Gemini applies its own default.
@@ -213,7 +225,11 @@ impl Provider for GeminiProvider {
             .first()
             .map(|i| i.request.model.clone())
             .unwrap_or_default();
-        let url = format!("{}/models/{model}:batchGenerateContent", self.endpoint(cx));
+        let url = format!(
+            "{}/models/{}:batchGenerateContent",
+            self.endpoint(cx),
+            path_segment("model id", &model)?
+        );
         let body = batch_request_body(&req, &model);
         let req = self.auth(HttpRequest::post(&url).json(body), cx);
         let value = post_json(&*self.http, req).await?;
@@ -225,7 +241,11 @@ impl Provider for GeminiProvider {
         upstream_id: &str,
         cx: &ProviderCx,
     ) -> Result<BatchHandle, ModelError> {
-        let url = format!("{}/batches/{upstream_id}", self.endpoint(cx));
+        let url = format!(
+            "{}/batches/{}",
+            self.endpoint(cx),
+            batch_segment(upstream_id)?
+        );
         let req = self.auth(HttpRequest::get(&url), cx);
         let value = post_json(&*self.http, req).await?;
         Ok(gemini_batch_to_handle(&value))
@@ -238,7 +258,11 @@ impl Provider for GeminiProvider {
     ) -> Result<BatchHandle, ModelError> {
         // Gemini's cancel returns an empty body, so report the transitional state and let the consumer
         // poll for the terminal one.
-        let url = format!("{}/batches/{upstream_id}:cancel", self.endpoint(cx));
+        let url = format!(
+            "{}/batches/{}:cancel",
+            self.endpoint(cx),
+            batch_segment(upstream_id)?
+        );
         let req = self.auth(HttpRequest::post(&url), cx);
         send_checked(&*self.http, req).await?;
         Ok(BatchHandle {
@@ -261,7 +285,11 @@ impl Provider for GeminiProvider {
         upstream_id: &str,
         cx: &ProviderCx,
     ) -> Result<BatchResultStream, ModelError> {
-        let url = format!("{}/batches/{upstream_id}", self.endpoint(cx));
+        let url = format!(
+            "{}/batches/{}",
+            self.endpoint(cx),
+            batch_segment(upstream_id)?
+        );
         let req = self.auth(HttpRequest::get(&url), cx);
         let value = post_json(&*self.http, req).await?;
         let entries = batch_inlined_responses(&value).cloned().unwrap_or_default();
@@ -272,6 +300,15 @@ impl Provider for GeminiProvider {
             .collect();
         Ok(Box::pin(stream::iter(results)))
     }
+}
+
+/// The path segment of a batch id. Gemini names a batch `batches/{id}`; [`gemini_batch_to_handle`]
+/// hands out the bare `{id}`, but a full resource name is accepted too, so the one leading `batches/`
+/// is stripped deliberately. Whatever remains must be exactly one segment ([`path_segment`]): an id
+/// can never walk to another collection.
+fn batch_segment(upstream_id: &str) -> Result<std::borrow::Cow<'_, str>, ModelError> {
+    let id = upstream_id.strip_prefix("batches/").unwrap_or(upstream_id);
+    path_segment("batch id", id)
 }
 
 fn embedding_request_to_gemini(req: &EmbeddingRequest, task_type: Option<&str>) -> Value {
@@ -817,9 +854,13 @@ fn audio_mime_type(format: &str) -> Option<&'static str> {
 
 /// Reject, before any network call, what the Gemini wire cannot carry, so the router can fall
 /// through without a health penalty: native compaction, an audio format Gemini does not take, and
-/// server-side conversation state (`previous_response_id` / `conversation` from the Responses
-/// dialect), whose history Gemini never saw. Answering without it would silently lose the context.
+/// server-side conversation state (a canonical continued response, or a raw `previous_response_id`
+/// / `conversation` from another dialect), whose history Gemini never saw. Answering without it would silently lose the context.
+///
+/// One check here is not a fall-through: a consumer `cachedContent` is a [`ModelError::InvalidRequest`] (see
+/// the module docs), because no Gemini-wire route may forward it.
 pub(crate) fn ensure_supported(req: &ChatRequest, provider: &str) -> Result<(), ModelError> {
+    refuse_previous_response(provider, req)?;
     if req.has_compaction()
         || req.extra.contains_key("context_management")
         || req.extra.contains_key("compaction")
@@ -835,6 +876,16 @@ pub(crate) fn ensure_supported(req: &ChatRequest, provider: &str) -> Result<(), 
             )));
         }
     }
+    // A cached content lives under the shared upstream credential, and llmleaf never creates one for a
+    // consumer: any name a consumer sends points at the operator's or another tenant's cache. Refused as
+    // a client error (not `Unsupported`: no other route should be tried with it either).
+    for key in ["cachedContent", "cached_content"] {
+        if req.extra.contains_key(key) {
+            return Err(ModelError::InvalidRequest(format!(
+                "`{key}` is not accepted: cached contents are not available through this gateway"
+            )));
+        }
+    }
     for part in req.messages.iter().flat_map(|message| &message.content) {
         if let ContentPart::InputAudio { format, .. } = part {
             if audio_mime_type(format).is_none() {
@@ -845,20 +896,6 @@ pub(crate) fn ensure_supported(req: &ChatRequest, provider: &str) -> Result<(), 
         }
     }
     Ok(())
-}
-
-/// Percent-encode a query-string value (RFC 3986 unreserved characters pass through).
-pub(crate) fn query_escape(value: &str) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(value.len());
-    for b in value.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(b));
-        } else {
-            let _ = write!(out, "%{b:02X}");
-        }
-    }
-    out
 }
 
 /// Map a Gemini `generateContent` *response* onto canonical [`StreamChunk`]s. `pub(crate)` because
@@ -1357,6 +1394,7 @@ mod tests {
             tools: vec![],
             tool_choice: None,
             thinking: None,
+            previous_response: None,
             extra: Default::default(),
         }
     }
@@ -1690,6 +1728,11 @@ mod tests {
         ));
         req.extra.insert("previous_response_id".into(), Value::Null);
         assert!(ensure_supported(&req, "gemini").is_ok());
+        req.previous_response = Some("resp_1".into());
+        assert!(matches!(
+            ensure_supported(&req, "gemini"),
+            Err(ModelError::Unsupported(_))
+        ));
     }
 
     #[test]
@@ -1725,11 +1768,6 @@ mod tests {
     }
 
     #[test]
-    fn page_tokens_are_query_escaped() {
-        assert_eq!(query_escape("ab+/=c-_.~"), "ab%2B%2F%3Dc-_.~");
-    }
-
-    #[test]
     fn builds_contents_and_generation_config() {
         let req = ChatRequest {
             model: "gemini-2.0-flash".into(),
@@ -1746,6 +1784,7 @@ mod tests {
             tools: vec![],
             tool_choice: None,
             thinking: None,
+            previous_response: None,
             extra: Default::default(),
         };
         let wire = request_to_gemini(&req);
@@ -1808,6 +1847,7 @@ mod tests {
             tools: vec![],
             tool_choice: None,
             thinking: None,
+            previous_response: None,
             extra: Default::default(),
         };
         assert!(ensure_supported(&req, "gemini").is_ok());
@@ -1832,6 +1872,7 @@ mod tests {
             tools: vec![],
             tool_choice: None,
             thinking: None,
+            previous_response: None,
             extra: Default::default(),
         };
         req.messages[0].content = vec![ContentPart::InputAudio {
@@ -1857,6 +1898,7 @@ mod tests {
             tools: vec![],
             tool_choice: None,
             thinking: Some(llmleaf_model::Thinking::Max),
+            previous_response: None,
             extra: Default::default(),
         };
         let wire = request_to_gemini(&req);
@@ -2052,5 +2094,118 @@ mod tests {
 
         // No key → skipped.
         assert!(gemini_inline_result(&json!({ "response": {} })).is_none());
+    }
+
+    /// A provider over a fake upstream that records every URL it is sent and answers `body`.
+    fn recording(body: Value) -> (GeminiProvider, Arc<std::sync::Mutex<Vec<String>>>) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let http = crate::fake::FakeHttpTransport::new(move |req| {
+            log.lock().unwrap().push(req.url.clone());
+            Ok(crate::fake::FakeResponse::ok_json(&body))
+        });
+        let transports = Transports {
+            http: Arc::new(http),
+            realtime: Arc::new(crate::fake::FakeRealtimeTransport::scripted(Vec::new())),
+        };
+        (GeminiProvider::new(&transports), seen)
+    }
+
+    #[tokio::test]
+    async fn model_id_stays_one_path_segment() {
+        let (p, seen) = recording(json!({ "candidates": [] }));
+        let cx = ProviderCx::default();
+        // Streaming upstream is the default, so the method is `streamGenerateContent`.
+        let req = &mut chat("gemini-2.5-pro", vec![Message::text(Role::User, "hi")]);
+        let _stream = p.chat(req.clone(), &cx).await.unwrap();
+        // The reported attack: a wildcard allow-list admits this id, and URL normalization used to
+        // turn it into `/models/gemini-2.5-pro`.
+        req.model = "gem/gemini-2.0-flash/../gemini-2.5-pro".into();
+        let _stream = p.chat(req.clone(), &cx).await.unwrap();
+        req.model = "gemini-2.5-pro:countTokens?alt=x#".into();
+        let _stream = p.chat(req.clone(), &cx).await.unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                format!("{DEFAULT_ENDPOINT}/models/gemini-2.5-pro:streamGenerateContent?alt=sse"),
+                format!(
+                    "{DEFAULT_ENDPOINT}/models/gem%2Fgemini-2.0-flash%2F..%2Fgemini-2.5-pro:streamGenerateContent?alt=sse"
+                ),
+                format!(
+                    "{DEFAULT_ENDPOINT}/models/gemini-2.5-pro%3AcountTokens%3Falt%3Dx%23:streamGenerateContent?alt=sse"
+                ),
+            ]
+        );
+        for bad in ["..", ".", "", "gemini\x00"] {
+            req.model = bad.into();
+            assert!(
+                matches!(
+                    p.chat(req.clone(), &cx).await,
+                    Err(ModelError::InvalidRequest(_))
+                ),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(seen.lock().unwrap().len(), 3, "a refused id sends nothing");
+    }
+
+    #[tokio::test]
+    async fn batch_ids_stay_inside_the_batches_collection() {
+        let (p, seen) = recording(json!({ "name": "batches/abc" }));
+        let cx = ProviderCx::default();
+        // The bare id llmleaf hands out and Gemini's full resource name address the same batch.
+        assert_eq!(p.batch_retrieve("abc", &cx).await.unwrap().id, "abc");
+        p.batch_retrieve("batches/abc", &cx).await.unwrap();
+        p.batch_cancel("abc", &cx).await.unwrap();
+        p.batch_retrieve("../models/x?y#", &cx).await.unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                format!("{DEFAULT_ENDPOINT}/batches/abc"),
+                format!("{DEFAULT_ENDPOINT}/batches/abc"),
+                format!("{DEFAULT_ENDPOINT}/batches/abc:cancel"),
+                format!("{DEFAULT_ENDPOINT}/batches/..%2Fmodels%2Fx%3Fy%23"),
+            ]
+        );
+        for bad in ["..", "batches/..", "batches/", "", "a\x1fb"] {
+            assert!(matches!(
+                p.batch_retrieve(bad, &cx).await,
+                Err(ModelError::InvalidRequest(_))
+            ));
+            assert!(matches!(
+                p.batch_cancel(bad, &cx).await,
+                Err(ModelError::InvalidRequest(_))
+            ));
+            assert!(matches!(
+                p.batch_results(bad, &cx).await,
+                Err(ModelError::InvalidRequest(_))
+            ));
+        }
+        assert_eq!(seen.lock().unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn consumer_cached_content_is_refused_before_any_request() {
+        let (p, seen) = recording(json!({ "candidates": [] }));
+        for key in ["cachedContent", "cached_content"] {
+            let mut req = chat("gemini-2.5-pro", vec![Message::text(Role::User, "hi")]);
+            req.stream = false;
+            req.extra
+                .insert(key.into(), json!("cachedContents/another-tenant"));
+            assert!(matches!(
+                ensure_supported(&req, "gemini"),
+                Err(ModelError::InvalidRequest(_))
+            ));
+            assert!(matches!(
+                p.chat(req, &ProviderCx::default()).await,
+                Err(ModelError::InvalidRequest(_))
+            ));
+        }
+        assert!(seen.lock().unwrap().is_empty());
+        // Other native fields still ride through.
+        let mut req = chat("gemini-2.5-pro", vec![Message::text(Role::User, "hi")]);
+        req.extra.insert("safetySettings".into(), json!([]));
+        assert!(ensure_supported(&req, "gemini").is_ok());
+        assert_eq!(request_to_gemini(&req)["safetySettings"], json!([]));
     }
 }

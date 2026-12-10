@@ -326,6 +326,7 @@ async fn drive(
                 tools: Vec::new(),
                 tool_choice: None,
                 thinking: None,
+                previous_response: None,
                 extra: Default::default(),
             };
             match provider.chat(req, &cx(wire)).await {

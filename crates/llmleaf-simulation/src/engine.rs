@@ -370,6 +370,7 @@ pub async fn run_scenario(seed: u64) -> Result<(), String> {
             tools: Vec::new(),
             tool_choice: None,
             thinking: None,
+            previous_response: None,
             extra: Default::default(),
         };
 

@@ -7,11 +7,19 @@
 //! 2. remote agents having no host to fork — they POST /create + WS /attach to this service
 //!
 //! Design:
-//! - one PTY per tab id (no singleton), isolated env + per-tab HISTFILE
-//! - auth accepts EITHER an operator session cookie OR the control bearer token (remote agents)
+//! - one PTY per tab id (no singleton), per-tab HISTFILE
+//! - the shell starts from a minimal allow-listed environment ([`SHELL_ENV_ALLOWLIST`]), never the
+//!   server's own: secrets handed to llmleaf-web via env (control token, OIDC client secret, ...) stay
+//!   out of the PTY
+//! - auth is an operator session cookie only. The machine control token (`[control].token`) is NOT a
+//!   terminal credential: every core node holds it, and a shell is far more than those nodes need.
+//!   The only other way in is the explicit `[control].allow_unauthenticated` dev opt-in.
+//! - the WebSocket attach additionally refuses a cross-origin `Origin` (cookie auth alone would let any
+//!   page the operator visits open the shell — cross-site WebSocket hijacking)
 //! - workspace root resolved as WORKSPACE_FOLDER -> /workspace -> current_dir
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -98,6 +106,42 @@ fn shell_program() -> String {
     std::env::var("SHELL").unwrap_or_else(|_| "bash".to_string())
 }
 
+/// The only server environment variables a terminal shell inherits: non-secret login basics. Everything
+/// else the server process carries (`LLMLEAF_*`, `env:`-referenced secrets, cloud credentials, ...) is
+/// dropped. `TERM`, `HISTFILE` and `PWD` are set explicitly on top.
+const SHELL_ENV_ALLOWLIST: &[&str] = &[
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "TZ",
+];
+
+/// Used when the server itself runs without a `PATH`, so the shell can still find basic tools.
+const FALLBACK_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
+
+/// Build the shell command with a cleared environment: only [`SHELL_ENV_ALLOWLIST`] entries (read via
+/// `lookup`, the process env in production) plus the terminal's own `TERM`/`HISTFILE`/`PWD`.
+fn shell_command(
+    program: &str,
+    cwd: &Path,
+    histfile: &Path,
+    lookup: impl Fn(&str) -> Option<OsString>,
+) -> CommandBuilder {
+    let mut cmd = CommandBuilder::new(program);
+    // `CommandBuilder::new` snapshots the whole process env; start from nothing instead.
+    cmd.env_clear();
+    for &key in SHELL_ENV_ALLOWLIST {
+        if let Some(val) = lookup(key) {
+            cmd.env(key, val);
+        }
+    }
+    if cmd.get_env("PATH").is_none() {
+        cmd.env("PATH", FALLBACK_PATH);
+    }
+    cmd.cwd(cwd);
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("HISTFILE", histfile);
+    cmd.env("PWD", cwd);
+    cmd
+}
+
 impl Default for TerminalManager {
     fn default() -> Self {
         Self::new()
@@ -141,16 +185,9 @@ impl TerminalManager {
             })
             .map_err(|e| format!("openpty: {e}"))?;
 
-        let mut cmd = CommandBuilder::new(shell_program());
-        cmd.cwd(&self.workspace_root);
-        // isolated env: keep minimal, overlay TERM etc. Do NOT inherit host's PWD.
-        cmd.env("TERM", "xterm-256color");
-        cmd.env("HISTFILE", histfile.to_string_lossy().to_string());
-        cmd.env("PWD", self.workspace_root.to_string_lossy().to_string());
-        // ensure HOME is sensible
-        if std::env::var("HOME").is_ok() {
-            // keep host HOME but not PWD
-        }
+        let cmd = shell_command(&shell_program(), &self.workspace_root, &histfile, |key| {
+            std::env::var_os(key)
+        });
 
         let child = pair
             .slave
@@ -251,70 +288,60 @@ impl TerminalManager {
     }
 }
 
-// ---------- auth: session cookie OR control bearer ----------
+// ---------- auth: operator session cookie only ----------
 
+/// Gate for every `/api/terminal/*` handler. Only a valid operator session opens a shell. The machine
+/// control token is deliberately NOT accepted: it is held by every core node and sent on every
+/// identity/verdict pull and usage push, so accepting it would hand a server-user shell to anything that
+/// can read a core node's config. `[control].allow_unauthenticated` is the explicit dev opt-in.
 async fn require_terminal_auth(
     state: &crate::state::AppState,
-    headers: HeaderMap,
-    jar: CookieJar,
+    jar: &CookieJar,
 ) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
-    // bearer check (sync)
-    if let Some(expected) = state
-        .config
-        .control
-        .token
-        .as_ref()
-        .and_then(|s| s.resolve())
-    {
-        if let Some(presented) = headers
-            .get(axum::http::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-        {
-            use sha2::{Digest, Sha256};
-            let a = Sha256::digest(presented.as_bytes());
-            let b = Sha256::digest(expected.as_bytes());
-            let mut diff = 0u8;
-            for (x, y) in a.iter().zip(b.iter()) {
-                diff |= x ^ y;
-            }
-            if diff == 0 {
-                return Ok(());
-            }
-        }
-    }
-
-    // session cookie check (async DB lookup) — a logged-in operator may use the terminal regardless
-    // of whether a control token is configured.
     if let Some(c) = jar.get(crate::auth::COOKIE) {
         if let Ok(Some(_sess)) = crate::db::session::lookup_session(&state.db, c.value()).await {
             return Ok(());
         }
     }
 
-    // No credential worked. Only an *explicit* dev opt-in opens the shell without auth — never the
-    // mere absence of a configured token (this endpoint spawns a real PTY: unauth = RCE).
+    // No session. Only an *explicit* dev opt-in opens the shell without auth (this endpoint spawns a
+    // real PTY: unauth = RCE).
     if state.config.control.allow_unauthenticated {
         return Ok(());
     }
 
     Err((
         StatusCode::UNAUTHORIZED,
-        Json(
-            serde_json::json!({ "error": "terminal: authentication required (session or control bearer)" }),
-        ),
+        Json(serde_json::json!({ "error": "terminal: operator session required" })),
     ))
+}
+
+/// A browser always sends `Origin` on a WebSocket handshake, and cookies ride along even when the page
+/// is on another origin. Refuse an `Origin` whose authority differs from `Host`; a request without
+/// `Origin` is not from a browser page, so the cookie check alone decides.
+fn same_origin(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(axum::http::header::ORIGIN) else {
+        return true;
+    };
+    let host = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok());
+    let authority = origin
+        .to_str()
+        .ok()
+        .and_then(|o| o.split_once("://"))
+        .map(|(_, rest)| rest.trim_end_matches('/'));
+    matches!((authority, host), (Some(a), Some(h)) if a.eq_ignore_ascii_case(h))
 }
 
 // ---------- handlers ----------
 
 async fn create_handler(
     State(state): State<crate::state::AppState>,
-    headers: HeaderMap,
     jar: CookieJar,
     Json(req): Json<Option<CreateReq>>,
 ) -> Response {
-    if let Err(resp) = require_terminal_auth(&state, headers, jar).await {
+    if let Err(resp) = require_terminal_auth(&state, &jar).await {
         return resp.into_response();
     }
     let manager = state.terminal.clone();
@@ -330,12 +357,8 @@ async fn create_handler(
     }
 }
 
-async fn list_handler(
-    State(state): State<crate::state::AppState>,
-    headers: HeaderMap,
-    jar: CookieJar,
-) -> Response {
-    if let Err(resp) = require_terminal_auth(&state, headers, jar).await {
+async fn list_handler(State(state): State<crate::state::AppState>, jar: CookieJar) -> Response {
+    if let Err(resp) = require_terminal_auth(&state, &jar).await {
         return resp.into_response();
     }
     let sessions = state.terminal.list().await;
@@ -344,11 +367,10 @@ async fn list_handler(
 
 async fn delete_handler(
     State(state): State<crate::state::AppState>,
-    headers: HeaderMap,
     jar: CookieJar,
     AxumPath(id): AxumPath<Uuid>,
 ) -> Response {
-    if let Err(resp) = require_terminal_auth(&state, headers, jar).await {
+    if let Err(resp) = require_terminal_auth(&state, &jar).await {
         return resp.into_response();
     }
     if state.terminal.remove(id).await {
@@ -371,7 +393,14 @@ async fn attach_handler(
 ) -> Response {
     // WS upgrade auth must be checked before upgrade; we cannot do async DB lookup after upgrade easily,
     // so we check here.
-    if let Err(resp) = require_terminal_auth(&state, headers, jar).await {
+    if !same_origin(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "terminal: cross-origin attach refused" })),
+        )
+            .into_response();
+    }
+    if let Err(resp) = require_terminal_auth(&state, &jar).await {
         return resp.into_response();
     }
     // verify session exists
@@ -479,6 +508,140 @@ pub fn router() -> Router<crate::state::AppState> {
     Router::new()
         .route("/api/terminal/create", post(create_handler))
         .route("/api/terminal/list", get(list_handler))
-        .route("/api/terminal/:id", delete(delete_handler))
-        .route("/api/terminal/:id/attach", get(attach_handler))
+        .route("/api/terminal/{id}", delete(delete_handler))
+        .route("/api/terminal/{id}/attach", get(attach_handler))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::AppState;
+
+    fn lookup_with_secrets(key: &str) -> Option<OsString> {
+        match key {
+            "PATH" => Some("/usr/bin:/bin".into()),
+            "HOME" => Some("/home/op".into()),
+            "LLMLEAF_CONTROL_TOKEN" | "OIDC_CLIENT_SECRET" | "AWS_SECRET_ACCESS_KEY" => {
+                Some("hunter2".into())
+            }
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn shell_env_is_allowlisted_not_inherited() {
+        let cmd = shell_command(
+            "bash",
+            Path::new("/workspace"),
+            Path::new("/tmp/h"),
+            lookup_with_secrets,
+        );
+        let env: HashMap<&str, &str> = cmd.iter_full_env_as_str().collect();
+        assert_eq!(env.get("PATH"), Some(&"/usr/bin:/bin"));
+        assert_eq!(env.get("HOME"), Some(&"/home/op"));
+        assert_eq!(env.get("TERM"), Some(&"xterm-256color"));
+        assert_eq!(env.get("HISTFILE"), Some(&"/tmp/h"));
+        assert_eq!(env.get("PWD"), Some(&"/workspace"));
+        assert!(
+            !env.values().any(|v| *v == "hunter2"),
+            "secret leaked: {env:?}"
+        );
+        // Nothing from the real process env survives either (it always has more than this).
+        for key in env.keys() {
+            assert!(
+                SHELL_ENV_ALLOWLIST.contains(key) || ["TERM", "HISTFILE", "PWD"].contains(key),
+                "unexpected env var {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_env_falls_back_to_a_basic_path() {
+        let cmd = shell_command("sh", Path::new("/w"), Path::new("/h"), |_| None);
+        assert_eq!(
+            cmd.get_env("PATH"),
+            Some(std::ffi::OsStr::new(FALLBACK_PATH))
+        );
+    }
+
+    #[test]
+    fn same_origin_check() {
+        let mut h = HeaderMap::new();
+        assert!(same_origin(&h), "no Origin: not a browser page");
+        h.insert("host", "ops.example:3000".parse().unwrap());
+        h.insert("origin", "https://ops.example:3000".parse().unwrap());
+        assert!(same_origin(&h));
+        h.insert("origin", "https://evil.example".parse().unwrap());
+        assert!(!same_origin(&h));
+        h.insert("origin", "null".parse().unwrap());
+        assert!(!same_origin(&h));
+    }
+
+    /// Serve `router()` on an ephemeral port. Building the router is itself a check: axum 0.8 panics
+    /// on the old `:id` path syntax.
+    async fn serve(state: AppState) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router().with_state(state))
+                .await
+                .unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn control_token_does_not_open_the_terminal() {
+        let st = AppState::for_test("[control]\ntoken = \"machine-token\"\n").await;
+        let session = crate::db::session::create_session(&st.db, "op", "password", 3600)
+            .await
+            .unwrap();
+        let base = serve(st).await;
+        let http = reqwest::Client::new();
+        let id = Uuid::new_v4();
+
+        // The core's bearer token: refused on every terminal route, including the `{id}` ones (a 401,
+        // not a router 404, proves the route matched).
+        for req in [
+            http.get(format!("{base}/api/terminal/list")),
+            http.post(format!("{base}/api/terminal/create"))
+                .json(&serde_json::json!({})),
+            http.delete(format!("{base}/api/terminal/{id}")),
+            http.get(format!("{base}/api/terminal/{id}/attach"))
+                .header("connection", "upgrade")
+                .header("upgrade", "websocket")
+                .header("sec-websocket-version", "13")
+                .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+        ] {
+            let resp = req.bearer_auth("machine-token").send().await.unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        // An operator session still works.
+        let cookie = format!("{}={session}", crate::auth::COOKIE);
+        let resp = http
+            .get(format!("{base}/api/terminal/list"))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let resp = http
+            .delete(format!("{base}/api/terminal/{id}"))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND); // authed, routed, no such terminal
+    }
+
+    #[tokio::test]
+    async fn dev_opt_in_still_opens_without_credentials() {
+        let base =
+            serve(AppState::for_test("[control]\nallow_unauthenticated = true\n").await).await;
+        let resp = reqwest::get(format!("{base}/api/terminal/list"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
 }

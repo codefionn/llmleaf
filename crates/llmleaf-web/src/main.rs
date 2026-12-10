@@ -38,17 +38,24 @@ async fn main() {
         }
     };
     let master_hash = Arc::new(config.auth.resolved_password_hash());
+    if config.control.allow_unauthenticated {
+        // The terminal never accepts the control token, so the opt-in opens it even with a token set.
+        tracing::warn!(
+            "allow_unauthenticated = true — the web terminal (a shell) is OPEN without an operator \
+             session (dev only)."
+        );
+    }
     if config.control.token.is_none() {
         if config.control.allow_unauthenticated {
             tracing::warn!(
                 "[control].token is unset and allow_unauthenticated = true — the \
-                 identity/verdicts/usage endpoints AND the web terminal are OPEN (dev only)."
+                 identity/verdicts/usage endpoints are OPEN (dev only)."
             );
         } else {
             tracing::warn!(
-                "[control].token is unset — the identity/verdicts/usage endpoints and the web \
-                 terminal are DISABLED (fail closed). Set [control].token, or set \
-                 allow_unauthenticated = true for local development."
+                "[control].token is unset — the identity/verdicts/usage endpoints are DISABLED \
+                 (fail closed). Set [control].token, or set allow_unauthenticated = true for local \
+                 development."
             );
         }
     }

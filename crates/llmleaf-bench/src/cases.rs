@@ -1095,6 +1095,7 @@ fn small_request() -> ChatRequest {
         tools: Vec::new(),
         tool_choice: None,
         thinking: None,
+        previous_response: None,
         extra: Default::default(),
     }
 }

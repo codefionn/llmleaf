@@ -89,7 +89,50 @@ pub async fn verdicts(db: &Db) -> Result<HashMap<String, Verdict>, sqlx::Error> 
     Ok(out)
 }
 
-/// Per-key last-seen instants (max event ts), for the UI roster.
+/// How usage events name a key, mirroring the core: events carry the key's *display id* (its `name` if
+/// set, else its `id`), while verdicts and every `keys` row are addressed by the raw `id`. Built from
+/// the roster in the same `ORDER BY id` the identity pull serves it, with the core's collision rule: when
+/// two keys share a display id the first wins and the core drops the rest, so only the winner maps.
+#[derive(Debug, Default)]
+pub struct KeyIds {
+    raw_by_display: HashMap<String, String>,
+    display_by_raw: HashMap<String, String>,
+}
+
+impl KeyIds {
+    /// The raw key id an event's `key` field refers to, or `None` (a config-file key, a deleted key,
+    /// or a display id that lost a collision).
+    pub fn raw_for_event_key(&self, event_key: &str) -> Option<&str> {
+        self.raw_by_display.get(event_key).map(String::as_str)
+    }
+
+    /// The display id the core reports this raw key under on the event stream.
+    pub fn event_key_for_raw(&self, raw_id: &str) -> Option<&str> {
+        self.display_by_raw.get(raw_id).map(String::as_str)
+    }
+}
+
+/// Load the display-id ↔ raw-id mapping for the whole roster (see [`KeyIds`]).
+pub async fn key_ids(db: &Db) -> Result<KeyIds, sqlx::Error> {
+    let rows = sqlx::query("SELECT id, name FROM keys ORDER BY id")
+        .fetch_all(db)
+        .await?;
+    let mut ids = KeyIds::default();
+    for r in rows {
+        let id: String = r.get("id");
+        let display = r
+            .get::<Option<String>, _>("name")
+            .unwrap_or_else(|| id.clone());
+        if ids.raw_by_display.contains_key(&display) {
+            continue; // the core drops a colliding entry: first (lowest id) wins
+        }
+        ids.raw_by_display.insert(display.clone(), id.clone());
+        ids.display_by_raw.insert(id, display);
+    }
+    Ok(ids)
+}
+
+/// Per-key last-seen instants (max event ts), keyed by the event's key (the display id), for the UI.
 async fn last_seen_map(db: &Db) -> Result<HashMap<String, u64>, sqlx::Error> {
     let rows = sqlx::query(
         "SELECT key_id, MAX(ts_ms) AS last FROM events WHERE key_id IS NOT NULL GROUP BY key_id",
@@ -111,7 +154,11 @@ pub async fn list_rows(db: &Db) -> Result<Vec<KeyRow>, sqlx::Error> {
     Ok(all(db)
         .await?
         .iter()
-        .map(|rec| rec.to_row(seen.get(&rec.id).copied()))
+        .map(|rec| {
+            // Events name a key by its display id: the name if set, else the id.
+            let event_key = rec.name.as_deref().unwrap_or(&rec.id);
+            rec.to_row(seen.get(event_key).copied())
+        })
         .collect())
 }
 
@@ -216,6 +263,7 @@ pub async fn set_narrow(db: &Db, id: &str, models: &[String]) -> Result<(), sqlx
 
 /// Limiter helper: suspend a key until `until` (unix secs) with source='limiter', WITHOUT touching a
 /// block or model narrowing an operator may have set. No-op if already suspended at least that long.
+/// `key_id` is the RAW id; resolve an event's display id with [`KeyIds::raw_for_event_key`] first.
 pub async fn limiter_suspend(db: &Db, key_id: &str, until: u64) -> Result<(), sqlx::Error> {
     let now = now_ms() as i64;
     sqlx::query(
@@ -243,7 +291,7 @@ pub async fn limiter_suspended_ids(db: &Db) -> Result<Vec<String>, sqlx::Error> 
 }
 
 /// Limiter helper: lift a suspension that the limiter itself set and that has now expired or no longer
-/// applies. Never clears an operator ('manual') suspension.
+/// applies. Never clears an operator ('manual') suspension. `key_id` is the RAW id.
 pub async fn limiter_clear(db: &Db, key_id: &str) -> Result<(), sqlx::Error> {
     let now = now_ms() as i64;
     sqlx::query(
@@ -296,6 +344,30 @@ mod tests {
         let v = verdicts(&db).await.unwrap();
         assert_eq!(v.len(), 1);
         assert!(v["team-b"].blocked);
+    }
+
+    #[tokio::test]
+    async fn key_ids_and_last_seen_use_the_display_id() {
+        let db = mem().await;
+        create(&db, "key-1", "$2y$12$h", Some("Team A"), &[])
+            .await
+            .unwrap();
+        create(&db, "key-2", "$2y$12$h", None, &[]).await.unwrap();
+        let ids = key_ids(&db).await.unwrap();
+        assert_eq!(ids.raw_for_event_key("Team A"), Some("key-1"));
+        assert_eq!(ids.raw_for_event_key("key-1"), None); // the core never reports it by raw id
+        assert_eq!(ids.raw_for_event_key("key-2"), Some("key-2"));
+        assert_eq!(ids.event_key_for_raw("key-1"), Some("Team A"));
+
+        sqlx::query(
+            "INSERT INTO events (ts_ms, kind, key_id) VALUES (42, 'request_started', 'Team A')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let rows = list_rows(&db).await.unwrap();
+        let named = rows.iter().find(|r| r.id == "key-1").unwrap();
+        assert_eq!(named.last_seen_ms, Some(42));
     }
 
     #[tokio::test]

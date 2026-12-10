@@ -38,7 +38,7 @@ use llmleaf_model::{
     Message, Modality, ModelError, ModelInfo, ResponseStream, Role, StreamChunk, Thinking,
     ToolCallDelta, Usage,
 };
-use llmleaf_provider::{Provider, ProviderCx};
+use llmleaf_provider::{refuse_previous_response, Provider, ProviderCx};
 use serde_json::{json, Map, Value};
 
 use std::sync::Arc;
@@ -98,6 +98,7 @@ impl Provider for OllamaProvider {
     }
 
     async fn chat(&self, req: ChatRequest, cx: &ProviderCx) -> Result<ResponseStream, ModelError> {
+        refuse_previous_response(self.name(), &req)?;
         if req.extra.contains_key("context_management")
             || req.extra.contains_key("compaction")
             || req.has_compaction()
@@ -755,6 +756,7 @@ mod tests {
             tools: vec![],
             tool_choice: None,
             thinking: None,
+            previous_response: None,
             extra: Default::default(),
         };
         let wire = request_to_ollama(&req, Some("5m"), true);
@@ -792,6 +794,7 @@ mod tests {
             tools: vec![],
             tool_choice: None,
             thinking: None,
+            previous_response: None,
             extra,
         };
         let wire = request_to_ollama(&req, None, true);
@@ -818,6 +821,7 @@ mod tests {
                 tools: vec![],
                 tool_choice: None,
                 thinking: Some(t),
+                previous_response: None,
                 extra: Default::default(),
             };
             req.thinking = Some(t);
@@ -859,6 +863,7 @@ mod tests {
             tools: vec![tool],
             tool_choice: None,
             thinking: None,
+            previous_response: None,
             extra: Default::default(),
         };
         let wire = request_to_ollama(&req, None, true);
@@ -1097,6 +1102,7 @@ mod tests {
             tools: vec![],
             tool_choice: None,
             thinking: None,
+            previous_response: None,
             extra,
         }
     }

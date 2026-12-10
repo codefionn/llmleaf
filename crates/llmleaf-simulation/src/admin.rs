@@ -125,6 +125,7 @@ fn chat_request(model: &str) -> ChatRequest {
         tools: Vec::new(),
         tool_choice: None,
         thinking: None,
+        previous_response: None,
         extra: Default::default(),
     }
 }

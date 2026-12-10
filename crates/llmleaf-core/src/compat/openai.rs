@@ -33,9 +33,12 @@ pub fn parse_chat_request(value: Value) -> Result<ChatRequest, ModelError> {
 
     let messages = parse_messages(obj.remove("messages"))?;
 
-    let max_tokens = obj
-        .remove("max_completion_tokens")
-        .or_else(|| obj.remove("max_tokens"))
+    // Both names are consumed (`max_completion_tokens` wins): left in `extra`, the loser would reach the
+    // upstream as a second, different cap next to the one the wire edge emits.
+    let max_completion_tokens = obj.remove("max_completion_tokens");
+    let legacy_max_tokens = obj.remove("max_tokens");
+    let max_tokens = max_completion_tokens
+        .or(legacy_max_tokens)
         .and_then(|v| v.as_u64())
         .map(|n| n as u32);
     let temperature = obj
@@ -84,6 +87,7 @@ pub fn parse_chat_request(value: Value) -> Result<ChatRequest, ModelError> {
         tools,
         tool_choice,
         thinking,
+        previous_response: None,
         extra,
     })
 }
@@ -873,6 +877,18 @@ mod tests {
         assert_eq!(req.messages.len(), 1);
         assert_eq!(req.messages[0].text_content(), "hi");
         assert!(!req.stream);
+    }
+
+    #[test]
+    fn both_cap_names_are_consumed_and_max_completion_tokens_wins() {
+        let req = parse_chat_request(json!({
+            "model": "m", "messages": [{ "role": "user", "content": "hi" }],
+            "max_completion_tokens": 10, "max_tokens": 4096
+        }))
+        .unwrap();
+        assert_eq!(req.max_tokens, Some(10));
+        assert!(!req.extra.contains_key("max_tokens"));
+        assert!(!req.extra.contains_key("max_completion_tokens"));
     }
 
     #[test]

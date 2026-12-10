@@ -17,7 +17,9 @@
 //!
 //! **Conversation state:** llmleaf keeps no node-local response database. `store` and
 //! `previous_response_id` are instead proxied to a Responses-speaking upstream, allowing the upstream
-//! response id to preserve reasoning state. Stateless encrypted-reasoning replay remains supported.
+//! response id to preserve reasoning state. `previous_response_id` maps to the canonical
+//! [`ChatRequest::previous_response`], so the core can bind it to the calling key and a provider that
+//! cannot continue a stored response refuses it instead of dropping it. Stateless encrypted-reasoning replay remains supported.
 //! An `item_reference` input item and `background: true` are rejected because they require retrieval or
 //! polling state that the gateway does not hold.
 //! - Responses-only knobs we do not model (`text`, `truncation`, `include`, `metadata`,
@@ -62,11 +64,11 @@ pub fn parse_responses_request(value: Value) -> Result<ChatRequest, ModelError> 
         _ => return Err(mapping("`model` is required and must be a string")),
     };
 
-    if let Some(value) = obj.get("previous_response_id") {
-        if !value.is_null() && !value.is_string() {
-            return Err(mapping("`previous_response_id` must be a string or null"));
-        }
-    }
+    let previous_response = match obj.remove("previous_response_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) => Some(id),
+        Some(_) => return Err(mapping("`previous_response_id` must be a string or null")),
+    };
     if obj.remove("background").and_then(|v| v.as_bool()) == Some(true) {
         return Err(mapping(
             "`background: true` is not supported: llmleaf does not store responses for later retrieval",
@@ -149,6 +151,7 @@ pub fn parse_responses_request(value: Value) -> Result<ChatRequest, ModelError> 
         tools,
         tool_choice,
         thinking,
+        previous_response,
         extra,
     })
 }
@@ -568,11 +571,7 @@ impl RequestEcho {
             text: req.extra.get("text").cloned(),
             truncation: req.extra.get("truncation").cloned(),
             context_management: req.extra.get("context_management").cloned(),
-            previous_response_id: req
-                .extra
-                .get("previous_response_id")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
+            previous_response_id: req.previous_response.clone(),
             store: req
                 .extra
                 .get("store")
@@ -1800,10 +1799,34 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(req.extra["store"], true);
-        assert_eq!(req.extra["previous_response_id"], "resp_1");
+        assert_eq!(req.previous_response.as_deref(), Some("resp_1"));
+        assert!(!req.extra.contains_key("previous_response_id"));
         assert_eq!(req.extra["metadata"]["k"], "v");
         assert_eq!(req.extra["truncation"], "auto");
         assert!(req.extra.contains_key("text"));
+    }
+
+    #[test]
+    fn previous_response_id_lifts_into_the_canonical_field() {
+        // `null` means no continuation, and leaves nothing behind in `extra`.
+        let req = parse_responses_request(json!({
+            "model": "m", "input": "hi", "previous_response_id": null
+        }))
+        .unwrap();
+        assert_eq!(req.previous_response, None);
+        assert!(!req.extra.contains_key("previous_response_id"));
+        assert!(parse_responses_request(json!({
+            "model": "m", "input": "hi", "previous_response_id": 7
+        }))
+        .is_err());
+
+        // The rendered response echoes the id the consumer sent, read from the canonical field.
+        let req = parse_responses_request(json!({
+            "model": "m", "input": "hi", "previous_response_id": "resp_1"
+        }))
+        .unwrap();
+        let wire = response_to_responses(&sample_response(), &RequestEcho::from_request(&req), 1);
+        assert_eq!(wire["previous_response_id"], "resp_1");
     }
 
     #[test]

@@ -7,7 +7,8 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use llmleaf_core::{
-    InterceptHook, InterceptOutcome, InterceptPhase, Interceptor, OnError, ResolvedAuth,
+    pattern_matches, InterceptHook, InterceptOutcome, InterceptPhase, Interceptor, OnError,
+    ResolvedAuth,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -20,8 +21,11 @@ pub struct HttpInterceptor {
     timeout: Duration,
     on_error: OnError,
     phases: HashSet<InterceptPhase>,
-    keys: Option<HashSet<String>>,
-    models: Option<HashSet<String>>,
+    /// Scope filters. Entries are allow-list patterns (exact ids or `*` wildcards), matched with the
+    /// same rule key allow-lists use, so a hook scoped to `gem/gemini-2.0-flash*` covers exactly what
+    /// an allow-list with that entry grants.
+    keys: Option<Vec<String>>,
+    models: Option<Vec<String>>,
 }
 
 #[derive(Serialize)]
@@ -54,8 +58,8 @@ impl HttpInterceptor {
             timeout: Duration::from_millis(cfg.timeout_ms.max(1)),
             on_error: cfg.on_error,
             phases: cfg.phases.iter().copied().collect(),
-            keys: cfg.keys.as_ref().map(|v| v.iter().cloned().collect()),
-            models: cfg.models.as_ref().map(|v| v.iter().cloned().collect()),
+            keys: cfg.keys.clone(),
+            models: cfg.models.clone(),
         }
     }
 
@@ -74,8 +78,14 @@ impl HttpInterceptor {
 impl Interceptor for HttpInterceptor {
     fn applies(&self, phase: InterceptPhase, key: &str, model: &str) -> bool {
         self.phases.contains(&phase)
-            && self.keys.as_ref().is_none_or(|k| k.contains(key))
-            && self.models.as_ref().is_none_or(|m| m.contains(model))
+            && self
+                .keys
+                .as_ref()
+                .is_none_or(|k| k.iter().any(|p| pattern_matches(p, key)))
+            && self
+                .models
+                .as_ref()
+                .is_none_or(|m| m.iter().any(|p| pattern_matches(p, model)))
     }
 
     async fn screen(
@@ -166,6 +176,31 @@ mod tests {
         assert!(!ic.applies(InterceptPhase::Response, "k1", "gpt-4o"));
         assert!(!ic.applies(InterceptPhase::Request, "other", "gpt-4o"));
         assert!(!ic.applies(InterceptPhase::Request, "k1", "other"));
+    }
+
+    #[test]
+    fn applies_scope_filters_accept_wildcards_like_allow_lists() {
+        let ic = interceptor(hook(
+            vec![InterceptPhase::Request],
+            Some(vec!["team-a-*".into(), "oauth:*".into()]),
+            Some(vec!["gem/gemini-2.0-flash*".into()]),
+        ));
+        assert!(ic.applies(
+            InterceptPhase::Request,
+            "team-a-alice",
+            "gem/gemini-2.0-flash"
+        ));
+        assert!(ic.applies(
+            InterceptPhase::Request,
+            "oauth:u1",
+            "gem/gemini-2.0-flash-001"
+        ));
+        assert!(!ic.applies(InterceptPhase::Request, "team-b", "gem/gemini-2.0-flash"));
+        assert!(!ic.applies(
+            InterceptPhase::Request,
+            "team-a-alice",
+            "gem/gemini-2.5-pro"
+        ));
     }
 
     #[test]

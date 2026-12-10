@@ -68,6 +68,11 @@ pub enum EngineError {
     /// Treated as not-found rather than a server error: the id is opaque and may be stale or foreign.
     #[error("batch '{0}' not found")]
     BatchNotFound(String),
+    /// A continued response (`ChatRequest::previous_response`) that is not an owner-bound id issued
+    /// to this key (forged, tampered, a raw upstream id, or another key's). Reported as not-found,
+    /// never revealing that it exists.
+    #[error("response '{0}' not found")]
+    ResponseNotFound(String),
 }
 
 /// The one sanctioned hot-path insertion (SOUL.md principle 1): an external service the core calls
@@ -119,6 +124,24 @@ struct Dispatched<T> {
     /// The rate-limit admission guard (concurrency permits). Kept alive for the life of the request:
     /// moved into the instrumented stream for streaming modalities, held until return for batch ones.
     guard: RateGuard,
+}
+
+/// Price provider-reported usage by the model that actually served it. The upstream id is what the
+/// provider billed; the logical id is a consumer-chosen string (a prefix route like `oai/gpt-4o` is never
+/// a dataset key), so pricing by it left cost empty and blinded cost caps. The logical id is only the
+/// fallback, for a route whose upstream id is a private alias (an Azure deployment name, say) while the
+/// operator named the route after the priced model.
+fn price_served(
+    pricing: &Pricing,
+    upstream_model: &str,
+    logical_model: &str,
+    usage: llmleaf_model::Usage,
+) -> llmleaf_model::Usage {
+    if pricing.knows(upstream_model) {
+        pricing.price(upstream_model, usage)
+    } else {
+        pricing.price(logical_model, usage)
+    }
 }
 
 /// A native-realtime-capable target the realtime edge can drive directly (the analogue, for sessions,
@@ -317,7 +340,9 @@ impl Engine {
             tracing::warn!(
                 "[server].batch_id_secret is not set: batch ids are unsigned and not bound to \
                  their creating key — any authenticated key that learns a batch id can poll, \
-                 cancel, or read its results. Set a shared secret to bind batches to their owner."
+                 cancel, or read its results, and response ids are passed through unbound, so any \
+                 key that learns one can continue another key's stored response. Set a shared \
+                 secret to bind batch and response ids to their owner."
             );
         }
         Engine {
@@ -573,6 +598,42 @@ impl Engine {
     /// case, paying nothing), the rewritten request on `Rewrite`, or [`EngineError::Blocked`] on
     /// `Block`. This is the single sanctioned hot-path insertion (principle 1); the operator pays its
     /// latency knowingly by opting the route/key in.
+    /// Bind a continued response ([`ChatRequest::previous_response`]) to the calling key.
+    ///
+    /// Upstream response stores are scoped to the provider credential, which every tenant shares.
+    /// With signed ids (`[server].batch_id_secret`), response ids handed to consumers are owner-bound
+    /// ([`batch_id::encode_response`]); here the continued id must be such a token minted for `key`,
+    /// and is replaced by the upstream id it wraps. Without a secret the legacy pass-through stays (as
+    /// for batch ids; the engine warns at startup). Refusing pass-through fields that reach shared
+    /// upstream state is the business of the provider extensions that know those fields.
+    fn bind_stored_state(
+        &self,
+        previous_response: &mut Option<String>,
+        key: &str,
+    ) -> Result<(), EngineError> {
+        let (Some(signer), Some(token)) =
+            (self.batch_signer.as_deref(), previous_response.as_mut())
+        else {
+            return Ok(());
+        };
+        match batch_id::decode_response(token, signer) {
+            Ok((upstream, owner)) if owner == key => {
+                *token = upstream;
+                Ok(())
+            }
+            _ => Err(EngineError::ResponseNotFound(token.clone())),
+        }
+    }
+
+    /// Whether request-phase screening applies to `key` calling `model`. Surfaces that cannot route a
+    /// payload through [`Self::screen_request`] (the native realtime proxy pumps client frames verbatim)
+    /// use this to pick a path that can be screened instead of silently skipping the interceptor.
+    pub fn screens_requests(&self, key: &str, model: &str) -> bool {
+        self.interceptor
+            .as_ref()
+            .is_some_and(|ic| ic.applies(InterceptPhase::Request, key, model))
+    }
+
     async fn screen_request<T: serde::Serialize + serde::de::DeserializeOwned>(
         &self,
         req: T,
@@ -710,6 +771,16 @@ impl Engine {
         self.pricing.price(model, usage)
     }
 
+    /// Price usage for the model that served it: see [`price_served`].
+    pub fn price_served(
+        &self,
+        upstream_model: &str,
+        logical_model: &str,
+        usage: llmleaf_model::Usage,
+    ) -> llmleaf_model::Usage {
+        price_served(&self.pricing, upstream_model, logical_model, usage)
+    }
+
     /// Run a chat request through the pipeline. `key` is the authorized key id (for events),
     /// `request_id` correlates the lifecycle, `now` is unix-seconds supplied by the caller (the core
     /// holds no clock for decisions — principle 9).
@@ -721,6 +792,8 @@ impl Engine {
         now: u64,
     ) -> Result<ResponseStream, EngineError> {
         let logical_model = req.model.clone();
+        let mut req = req;
+        self.bind_stored_state(&mut req.previous_response, &key)?;
         let req = self.screen_request(req, &key, &logical_model).await?;
         let payload = self.payload(&req);
         let dispatched = self
@@ -777,7 +850,7 @@ impl Engine {
             rate,
             guard,
         } = dispatched;
-        resp.usage = self.pricing.price(&logical_model, resp.usage);
+        resp.usage = price_served(&self.pricing, &upstream_model, &logical_model, resp.usage);
         // Debit the observed tokens against this provider/model's tokens/min bucket (the cost was unknown
         // at admission); then release the concurrency permit by dropping the guard.
         rate.debit_tokens(
@@ -829,7 +902,7 @@ impl Engine {
             rate,
             guard,
         } = dispatched;
-        resp.usage = self.pricing.price(&logical_model, resp.usage);
+        resp.usage = price_served(&self.pricing, &upstream_model, &logical_model, resp.usage);
         rate.debit_tokens(
             &provider,
             &upstream_model,
@@ -878,7 +951,7 @@ impl Engine {
             guard,
         } = dispatched;
         if resp.usage.cost_usd.is_none() {
-            resp.usage = self.pricing.price(&logical_model, resp.usage);
+            resp.usage = price_served(&self.pricing, &upstream_model, &logical_model, resp.usage);
         }
         rate.debit_tokens(
             &provider,
@@ -987,7 +1060,7 @@ impl Engine {
             rate,
             guard,
         } = dispatched;
-        resp.usage = self.pricing.price(&logical_model, resp.usage);
+        resp.usage = price_served(&self.pricing, &upstream_model, &logical_model, resp.usage);
         rate.debit_tokens(
             &provider,
             &upstream_model,
@@ -1020,6 +1093,20 @@ impl Engine {
     ) -> Result<BatchHandle, EngineError> {
         if spec.items.is_empty() {
             return Err(EngineError::EmptyBatch);
+        }
+        // Screen every line exactly like a live request: a batch is the same prompts submitted later,
+        // so skipping `[control.intercept]` here would let any blocked payload through as a batch.
+        let mut spec = spec;
+        for item in spec.items.iter_mut() {
+            self.bind_stored_state(&mut item.request.previous_response, &key)?;
+            if self.screens_requests(&key, &item.request.model) {
+                let model = item.request.model.clone();
+                item.request = self
+                    .screen_request(item.request.clone(), &key, &model)
+                    .await?;
+                // A rewrite may not re-route the line: the key was authorized for `model`.
+                item.request.model = model;
+            }
         }
         let topo = self.topology();
         let (provider_name, routing_model, spec) = Self::resolve_batch(&topo, spec)?;
@@ -1341,7 +1428,9 @@ impl Engine {
                         }
                         // The provider lacks this modality: not a failure, not a health signal. Release the
                         // admission guard and try the next link without penalizing.
-                        Err(e @ ModelError::Unsupported(_)) => {
+                        // Same for a request this provider refuses to send (nothing reached upstream): a
+                        // caller-controlled error must never be able to cool a provider down for everyone.
+                        Err(e @ (ModelError::Unsupported(_) | ModelError::InvalidRequest(_))) => {
                             drop(guard);
                             last_err = Some(e);
                         }
@@ -1445,6 +1534,7 @@ impl Engine {
         } = d;
         let events = self.events.clone();
         let pricing = self.pricing.clone();
+        let signer = self.batch_signer.clone();
         Box::pin(stream! {
             // Hold the concurrency permit for the life of the stream; the generator dropping (normal end,
             // error, or client disconnect) releases it.
@@ -1453,8 +1543,15 @@ impl Engine {
             let mut finish: Option<FinishReason> = None;
             while let Some(item) = inner.next().await {
                 match item {
+                    // The upstream response id is the continuation handle into a store every tenant of
+                    // the credential shares: bind it to this key before any consumer sees it.
+                    Ok(StreamChunk::Start { id, model: m }) if signer.is_some() && !id.is_empty() => {
+                        let signer = signer.as_deref().expect("checked is_some");
+                        let id = batch_id::encode_response(&id, &key, signer);
+                        yield Ok(StreamChunk::Start { id, model: m });
+                    }
                     Ok(StreamChunk::Usage(u)) => {
-                        let priced = pricing.price(&model, u);
+                        let priced = price_served(&pricing, &upstream_model, &model, u);
                         // Debit observed tokens against this provider/model's tokens/min bucket (the cost
                         // was unknown at admission).
                         rate.debit_tokens(&provider, &upstream_model, priced.total_tokens, Instant::now());
@@ -1507,7 +1604,7 @@ impl Engine {
             while let Some(item) = inner.next().await {
                 match item {
                     Ok(AudioChunk::Usage(u)) => {
-                        let priced = pricing.price(&model, u);
+                        let priced = price_served(&pricing, &upstream_model, &model, u);
                         rate.debit_tokens(&provider, &upstream_model, priced.total_tokens, Instant::now());
                         events.emit(Event::Usage {
                             id: request_id.clone(),
@@ -1647,6 +1744,244 @@ mod tests {
         chat_req_for("solo-model")
     }
 
+    /// `engine_with` plus a batch/response id secret and an optional interceptor.
+    fn engine_signed(interceptor: Option<Arc<dyn Interceptor>>) -> Engine {
+        let mut registry = ProviderRegistry::new();
+        registry.register(
+            "p",
+            Arc::new(FlakyProvider {
+                name: "p".into(),
+                down: AtomicBool::new(false),
+                realtime: false,
+            }),
+        );
+        let config = Config {
+            server: ServerConfig {
+                batch_id_secret: Some(crate::config::Secret::new("test-secret")),
+                ..Default::default()
+            },
+            providers: vec![ProviderConfig {
+                name: "p".into(),
+                kind: "test".into(),
+                endpoint: None,
+                credential: None,
+                prefix: None,
+                settings: Default::default(),
+                limits: None,
+                model_limits: Default::default(),
+                oauth: None,
+            }],
+            routes: vec![RouteConfig {
+                model: "solo-model".into(),
+                targets: vec![Target {
+                    provider: "p".into(),
+                    model: Some("p".into()),
+                }],
+            }],
+            ..Default::default()
+        };
+        Engine::new(
+            &config,
+            Arc::new(registry),
+            EventBus::new(16),
+            Arc::new(Pricing::bundled().expect("bundled prices")),
+            interceptor,
+        )
+    }
+
+    struct BlockAll;
+
+    #[async_trait]
+    impl Interceptor for BlockAll {
+        fn applies(&self, phase: InterceptPhase, _key: &str, _model: &str) -> bool {
+            phase == InterceptPhase::Request
+        }
+        async fn screen(
+            &self,
+            _phase: InterceptPhase,
+            _key: &str,
+            _model: &str,
+            _payload: &Value,
+        ) -> InterceptOutcome {
+            InterceptOutcome::Block {
+                reason: "dlp".into(),
+            }
+        }
+    }
+
+    struct RefusingProvider;
+
+    #[async_trait]
+    impl Provider for RefusingProvider {
+        fn name(&self) -> &str {
+            "refuser"
+        }
+        async fn chat(
+            &self,
+            _req: ChatRequest,
+            _cx: &ProviderCx,
+        ) -> Result<ResponseStream, ModelError> {
+            Err(ModelError::InvalidRequest(
+                "model id is not one path segment".into(),
+            ))
+        }
+    }
+
+    /// A request the provider refuses to send must not cool the provider down for other tenants.
+    #[tokio::test]
+    async fn invalid_request_does_not_penalize_provider_health() {
+        let mut registry = ProviderRegistry::new();
+        registry.register("refuser", Arc::new(RefusingProvider));
+        let engine = {
+            let config = Config {
+                providers: vec![ProviderConfig {
+                    name: "refuser".into(),
+                    kind: "test".into(),
+                    endpoint: None,
+                    credential: None,
+                    prefix: None,
+                    settings: Default::default(),
+                    limits: None,
+                    model_limits: Default::default(),
+                    oauth: None,
+                }],
+                routes: vec![RouteConfig {
+                    model: "solo-model".into(),
+                    targets: vec![Target {
+                        provider: "refuser".into(),
+                        model: Some("..".into()),
+                    }],
+                }],
+                ..Default::default()
+            };
+            Engine::new(
+                &config,
+                Arc::new(registry),
+                EventBus::new(16),
+                Arc::new(Pricing::bundled().expect("bundled prices")),
+                None,
+            )
+        };
+        for _ in 0..2 {
+            let err = engine
+                .run(chat_req(), "k1".into(), "r".into(), 1)
+                .await
+                .err();
+            assert!(matches!(
+                err,
+                Some(EngineError::AllTargetsFailed(ModelError::InvalidRequest(_)))
+            ));
+        }
+        assert!(!engine.health.is_down("refuser", 1));
+    }
+
+    #[test]
+    fn usage_is_priced_by_the_upstream_model_not_the_consumer_string() {
+        let pricing = Pricing::bundled().expect("bundled prices");
+        let usage = Usage {
+            prompt_tokens: 1000,
+            completion_tokens: 1000,
+            total_tokens: 2000,
+            ..Default::default()
+        };
+        // A prefix route's logical id is never a dataset key; the upstream id is.
+        assert!(price_served(&pricing, "gpt-4o", "oai/gpt-4o", usage)
+            .cost_usd
+            .is_some());
+        // A private upstream alias falls back to the operator-named route.
+        assert!(price_served(&pricing, "my-deployment", "gpt-4o", usage)
+            .cost_usd
+            .is_some());
+        assert!(price_served(&pricing, "nope", "oai/nope", usage)
+            .cost_usd
+            .is_none());
+    }
+
+    #[test]
+    fn previous_response_must_be_owned_by_the_caller() {
+        let engine = engine_signed(None);
+        let signer = engine.batch_signer.as_deref().unwrap();
+        let token = batch_id::encode_response("resp_up", "k1", signer);
+
+        let mut previous = Some(token.clone());
+        engine.bind_stored_state(&mut previous, "k1").unwrap();
+        assert_eq!(previous.as_deref(), Some("resp_up"));
+
+        // Another key's token, and a raw upstream id, are both not-found.
+        for (who, id) in [("k2", token.as_str()), ("k1", "resp_up")] {
+            let mut previous = Some(id.to_string());
+            assert!(matches!(
+                engine.bind_stored_state(&mut previous, who),
+                Err(EngineError::ResponseNotFound(_))
+            ));
+        }
+        let mut none = None;
+        engine.bind_stored_state(&mut none, "k1").unwrap();
+        assert_eq!(none, None);
+    }
+
+    #[test]
+    fn previous_response_passes_through_unsigned() {
+        let engine = engine_with(&[("p", false, false)]);
+        let mut previous = Some("resp_up".to_string());
+        engine.bind_stored_state(&mut previous, "k1").unwrap();
+        assert_eq!(previous.as_deref(), Some("resp_up"));
+    }
+
+    #[tokio::test]
+    async fn foreign_previous_response_is_refused_before_dispatch() {
+        let engine = engine_signed(None);
+        let signer = engine.batch_signer.as_deref().unwrap();
+        let token = batch_id::encode_response("resp_up", "k2", signer);
+
+        let mut req = chat_req();
+        req.previous_response = Some(token.clone());
+        assert!(matches!(
+            engine.run(req.clone(), "k1".into(), "r1".into(), 1).await,
+            Err(EngineError::ResponseNotFound(id)) if id == token
+        ));
+        let spec = llmleaf_model::BatchSpec {
+            items: vec![llmleaf_model::BatchItem {
+                custom_id: "1".into(),
+                request: req,
+            }],
+        };
+        assert!(matches!(
+            engine.batch_create(spec, "k1".into(), "r2".into()).await,
+            Err(EngineError::ResponseNotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn response_ids_handed_out_are_bound_to_the_key() {
+        let engine = engine_signed(None);
+        let stream = engine
+            .run(chat_req(), "k1".into(), "r1".into(), 1)
+            .await
+            .unwrap();
+        let resp = collect(stream).await.unwrap();
+        let signer = engine.batch_signer.as_deref().unwrap();
+        assert_eq!(
+            batch_id::decode_response(&resp.id, signer).unwrap(),
+            ("x".to_string(), "k1".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_lines_are_screened_by_the_interceptor() {
+        let engine = engine_signed(Some(Arc::new(BlockAll)));
+        let spec = llmleaf_model::BatchSpec {
+            items: vec![llmleaf_model::BatchItem {
+                custom_id: "1".into(),
+                request: chat_req(),
+            }],
+        };
+        assert!(matches!(
+            engine.batch_create(spec, "k1".into(), "r1".into()).await,
+            Err(EngineError::Blocked(_))
+        ));
+    }
+
     fn chat_req_for(model: &str) -> ChatRequest {
         ChatRequest {
             model: model.into(),
@@ -1659,6 +1994,7 @@ mod tests {
             tools: Vec::new(),
             tool_choice: None,
             thinking: None,
+            previous_response: None,
             extra: Default::default(),
         }
     }

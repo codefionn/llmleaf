@@ -40,6 +40,12 @@ pub struct ChatRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<Thinking>,
 
+    /// Continue from a response this gateway returned earlier (its id). A dialect edge maps its own
+    /// continuation field here; a provider extension that cannot honor it refuses the request as
+    /// [`crate::ModelError::Unsupported`] rather than answering without the stored context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_response: Option<String>,
+
     /// Dialect-/provider-specific fields preserved verbatim through the core.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub extra: Map<String, Value>,

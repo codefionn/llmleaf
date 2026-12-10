@@ -689,6 +689,7 @@ mod tests {
             tools,
             tool_choice: None,
             thinking: None,
+            previous_response: None,
             extra: Default::default(),
         }
     }

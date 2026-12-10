@@ -29,7 +29,7 @@ use llmleaf_model::{
     RerankResult, ResponseStream, Role, StreamChunk, Thinking, ToolCallDelta, ToolChoice, ToolDef,
     Usage,
 };
-use llmleaf_provider::{Provider, ProviderCx};
+use llmleaf_provider::{refuse_previous_response, Provider, ProviderCx};
 use serde_json::{json, Map, Value};
 
 use std::sync::Arc;
@@ -90,6 +90,7 @@ impl Provider for CohereProvider {
     }
 
     async fn chat(&self, req: ChatRequest, cx: &ProviderCx) -> Result<ResponseStream, ModelError> {
+        refuse_previous_response(self.name(), &req)?;
         if req.extra.contains_key("context_management")
             || req.extra.contains_key("compaction")
             || req.has_compaction()
@@ -957,6 +958,7 @@ mod tests {
             tools: vec![],
             tool_choice: None,
             thinking: None,
+            previous_response: None,
             extra: Default::default(),
         };
         let wire = request_to_cohere(&req);
@@ -979,6 +981,7 @@ mod tests {
             tools: vec![],
             tool_choice: None,
             thinking: Some(llmleaf_model::Thinking::Low),
+            previous_response: None,
             extra: Default::default(),
         };
         let wire = request_to_cohere(&req);
@@ -1144,6 +1147,7 @@ mod tests {
             tools: vec![],
             tool_choice: None,
             thinking: None,
+            previous_response: None,
             extra: Default::default(),
         }
     }
