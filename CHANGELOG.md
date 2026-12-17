@@ -2,6 +2,61 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.6.8] - 2026-12-17
+
+Upstream OAuth 2 and workload identity federation, fixes from a security audit, and a refreshed pricing dataset.
+
+### Highlights
+
+- **Upstream OAuth 2**: A `[providers.oauth]` block makes llmleaf mint, cache and refresh upstream access tokens instead of sending a static credential.
+- **Workload identity federation**: Anthropic (`jwt_bearer`) and OpenAI (RFC 8693 `token_exchange`) trade an external identity token for a short-lived API token. llmleaf can sign those identity tokens itself with the new `[issuer]`.
+- **Security audit fixes**: Closes request-confusion and tenant-isolation holes in the core, the providers and llmleaf-web.
+- **Pricing dataset refresh**: Seven new models and one price cut in `GET /v1/models` and cost accounting.
+
+### Authentication
+
+#### Upstream OAuth 2
+- Supported grants are `client_credentials`, `refresh_token` (rotated tokens are kept) and `jwt_bearer` (RS256 service-account assertions). Google-format credentials files work too.
+- Kinds that accept OAuth 2 tokens bring their own defaults: `azure-openai` (Entra ID via `settings.tenant_id`), `vertex` and `gemini` (Google, with optional `quota_project`), `databricks` (workspace `/oidc/v1/token`), `huggingface` and `llmleaf`.
+- Other kinds refuse the block at startup. A pulled topology provider with an invalid block is skipped with a reason.
+
+#### Workload identity federation and the llmleaf issuer
+- The identity token comes from `subject_token`, `subject_token_file` (re-read on every exchange) or, with `self_issued`, from llmleaf's `[issuer]`.
+- The issuer signs one token per consumer key (`sub = llmleaf:key:<id>`), and llmleaf caches one upstream token per key. `key_params` maps keys to their own federation rule or service account.
+- `llmleaf issuer-jwks` prints the issuer's JWKS for upload. With `serve_discovery` llmleaf serves it under the issuer path.
+- A pulled topology can no longer name node-local credential files.
+
+### Security
+
+#### Core
+- With `batch_id_secret` set, Responses ids are bound to the key that issued them. Continuations travel in a canonical `previous_response` field that is checked against the caller. Provider adapters refuse upstream conversation objects and fallback model lists.
+- Every batch line goes through the request intercept hook.
+- Usage is priced by the upstream model, not by the model string the consumer sent.
+- Realtime refuses `session.update` model switches on both the bridge and the native proxy, and forces the bridge when the intercept hook applies.
+- Intercept `keys` and `models` filters accept `*` wildcards like `allowed_models`. A response-phase intercept config is rejected at load.
+- JWT identities are namespaced as `oauth:<sub>` and get limiter verdicts and role-scoped model listings. An unknown `kid` no longer falls back to another key, and `leeway` defaults to 0 s.
+- New `ModelError::InvalidRequest`: a request llmleaf refuses to send returns 400 and no longer counts against provider health.
+
+#### Providers
+- Model, deployment, batch and file ids are encoded as a single URL path segment. Dot segments and control bytes are refused.
+- Only one output-token cap reaches the upstream.
+- Gemini and Vertex refuse a consumer-supplied `cachedContent`.
+
+#### llmleaf-web
+- The terminal requires an operator session, checks `Origin` and starts the shell with a minimal environment.
+- OIDC uses the email claim only when `email_verified` is true.
+- Usage ingest clamps future timestamps and drops forged cost and token values.
+- Fixed a route syntax panic under axum 0.8, a raw-id vs display-name mismatch in the limiter, and integer `SUM` decoding that aborted the limiter pass.
+
+### Pricing dataset
+
+The collector ran against all ten providers. `crates/llmleaf-pricing/data/prices.json` grows from 170 to 177 models. No rows were pruned.
+
+- **OpenAI**: Added `gpt-6.3-astra` ($8 input / $0.40 cached / $40 output per MTok, 1,050,000-token context, 128,000 max output, reasoning), `gpt-6.3-astra-healthcare` and `gpt-6.2-astra-healthcare` (same rates, no published limits).
+- **Meta**: Added `muse-ember-1.1` ($0.07 / $0.002 / $0.35). `muse-ember-1.0` drops from $0.10 / $0.004 / $0.50 to the same rates.
+- **Mistral**: Added `mistral-5-flash` ($0.21 / $0.025 / $0.60), `mistral-5-nano` ($0.105 / $0.0125 / $0.30) and `mistral-7b` ($0.25 / $0.25). Mistral's pricing page moved to `docs.mistral.ai/inference/pricing`, and the collector follows the redirect.
+- Anthropic, Cohere, Moonshot, Z.AI, DeepSeek, MiniMax and Groq had no changes.
+
 ## [v0.6.7] - 2026-12-08
 
 Provider compatibility and multimodal release, fixing upstream request rejections, inline image delivery, reasoning replay, and response parsing across all first-party providers.
@@ -65,4 +120,5 @@ Provider compatibility and multimodal release, fixing upstream request rejection
 - **Ollama**: Stream `message.thinking` as `StreamChunk::Thinking` and replay assistant thinking text; resolve missing `tool_name` on tool results from prior calls by `tool_call_id`; assign monotonic tool-call indices; move `seed`, `frequency_penalty`, `presence_penalty`, and `top_k` into `options`; map `response_format` / `text.format` to `format`; relay `prompt_eval_cached_count` as `cache_read_tokens`; reject remote image URLs with `Unsupported` instead of silently stripping them.
 - **LM Studio**: Preserve the `capabilities` list (LM Studio 0.3.16+) on discovered models.
 
+[v0.6.8]: https://github.com/codefionn/llmleaf/compare/v0.6.7...v0.6.8
 [v0.6.7]: https://github.com/codefionn/llmleaf/compare/v0.6.6...v0.6.7
