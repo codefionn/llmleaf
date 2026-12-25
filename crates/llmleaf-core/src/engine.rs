@@ -1341,7 +1341,10 @@ impl Engine {
         let targets = topo
             .router
             .resolve(&logical_model)
-            .ok_or_else(|| EngineError::NoRoute(logical_model.clone()))?;
+            .ok_or_else(|| {
+                tracing::warn!(request_id = %request_id, key = %key, model = ?logical_model, "no route for model");
+                EngineError::NoRoute(logical_model.clone())
+            })?;
         if targets.is_empty() {
             return Err(EngineError::NoTargets(logical_model));
         }
@@ -1480,6 +1483,15 @@ impl Engine {
 
             let err = last_err
                 .unwrap_or_else(|| ModelError::Unavailable("no eligible targets".to_string()));
+            // The consumer gets this as a bare 4xx/5xx, so the node's log has to name the cause. Debug
+            // formatting escapes the upstream's text.
+            tracing::warn!(
+                request_id = %request_id,
+                key = %key,
+                model = ?logical_model,
+                error = ?err.to_string(),
+                "request failed on every target"
+            );
             self.events.emit(Event::RequestFailed {
                 id: request_id,
                 error: err.to_string(),

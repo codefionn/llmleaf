@@ -2,6 +2,27 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.6.9] - 2026-12-25
+
+Fixes for speech and transcription requests, and warnings in the log when a request fails.
+
+### Highlights
+
+- **Mistral voices**: `/v1/audio/speech` now sends the chosen voice to Mistral.
+- **OpenRouter voices**: Voice listings work for speech models behind OpenRouter without declaring them in the config.
+- **Failed requests are logged**: A 404 for an unknown model or a request that fails on every target leaves a warning that names the cause.
+
+### Provider Changes
+
+- **Mistral**: Speech requests carry the voice as `voice_id`, the field Mistral's API defines. They used `voice` before.
+- **OpenRouter**: Voices are read from `supported_voices` in OpenRouter's model catalog. A list under `[providers.settings.voices]` is used when the catalog names none for the model or cannot be fetched.
+- **OpenAI**: `gpt-*-transcribe` models reject `verbose_json`. llmleaf now asks them for `json` instead, so the transcript comes back without language and duration. `whisper-1` still gets `verbose_json`.
+
+### Logging
+
+- `no route for model` is logged as a warning with request id, key and model.
+- `request failed on every target` is logged as a warning with request id, key, model and the last upstream error.
+
 ## [v0.6.8] - 2026-12-17
 
 Upstream OAuth 2 and workload identity federation, fixes from a security audit, and a refreshed pricing dataset.
@@ -120,5 +141,6 @@ Provider compatibility and multimodal release, fixing upstream request rejection
 - **Ollama**: Stream `message.thinking` as `StreamChunk::Thinking` and replay assistant thinking text; resolve missing `tool_name` on tool results from prior calls by `tool_call_id`; assign monotonic tool-call indices; move `seed`, `frequency_penalty`, `presence_penalty`, and `top_k` into `options`; map `response_format` / `text.format` to `format`; relay `prompt_eval_cached_count` as `cache_read_tokens`; reject remote image URLs with `Unsupported` instead of silently stripping them.
 - **LM Studio**: Preserve the `capabilities` list (LM Studio 0.3.16+) on discovered models.
 
+[v0.6.9]: https://github.com/codefionn/llmleaf/compare/v0.6.8...v0.6.9
 [v0.6.8]: https://github.com/codefionn/llmleaf/compare/v0.6.7...v0.6.8
 [v0.6.7]: https://github.com/codefionn/llmleaf/compare/v0.6.6...v0.6.7

@@ -248,6 +248,12 @@ pub struct Brand {
     /// `true`, [`Provider::voices`] fetches the live catalog; when `false`, voices come from a documented
     /// static catalog (OpenAI) or an operator-declared one, never a guess.
     pub voices_api: bool,
+    /// Whether this brand's `GET /models` catalog names each speech model's voices under
+    /// `supported_voices` (OpenRouter does). [`Provider::voices`] then reads them from there.
+    pub catalog_voices: bool,
+    /// The request field `/audio/speech` reads the voice from: `voice` everywhere except Mistral, whose
+    /// schema calls it `voice_id` and ignores an unknown `voice`.
+    pub speech_voice_field: &'static str,
     /// Whether this brand's upstream exposes a usable `GET /models` listing. When `true`,
     /// [`Provider::models`] fetches the live catalog and parses it tolerantly (OpenAI id-only,
     /// OpenRouter context+pricing, Together's bare array, Cerebras's rich public catalog, …). When
@@ -353,6 +359,8 @@ impl Brand {
             realtime_native: false,
             transcription_json_base64: false,
             voices_api: false,
+            catalog_voices: false,
+            speech_voice_field: "voice",
             models_api: false,
             documented_models: None,
             allow_pricing_enrichment: true,
@@ -380,6 +388,8 @@ impl Brand {
             realtime_native: false,
             transcription_json_base64: false,
             voices_api: false,
+            catalog_voices: false,
+            speech_voice_field: "voice",
             models_api: false,
             documented_models: None,
             allow_pricing_enrichment: true,
@@ -423,6 +433,7 @@ impl Brand {
             // multipart upload every other brand uses — flag it so `transcribe` sends the right shape.
             "openrouter" => Brand {
                 transcription_json_base64: true,
+                catalog_voices: true,
                 models_api: true,
                 audio_input: true,
                 // OpenRouter serves `POST /api/v1/rerank` (Cohere/Jina-shaped, documents may be
@@ -567,6 +578,7 @@ impl Brand {
             // its own "jobs" dialect (`/v1/batch/jobs`), not OpenAI's `/v1/batches`.
             "mistral" => Brand {
                 voices_api: true,
+                speech_voice_field: "voice_id",
                 models_api: true,
                 batch_flavor: BatchFlavor::MistralJobs,
                 ..b("mistral", "https://api.mistral.ai/v1", AuthStyle::Bearer)
@@ -718,6 +730,8 @@ impl Brand {
                 realtime_native: false,
                 transcription_json_base64: false,
                 voices_api: false,
+                catalog_voices: false,
+                speech_voice_field: "voice",
                 // Azure lists models at the resource root (`/openai/models?api-version=`), not under a
                 // deployment — `models_url` builds that, NOT `url_for`.
                 models_api: true,
@@ -1239,6 +1253,32 @@ impl OpenAiCompatProvider {
             &self.brand,
             openai_wire_models_to_canonical(value),
         ))
+    }
+
+    /// The voices the brand's own model catalog publishes for `model` (`supported_voices`, see
+    /// [`Brand::catalog_voices`]). Asks for the speech slice of the catalog only. Empty when the model
+    /// is not listed or names no voices.
+    async fn fetch_catalog_voices(
+        &self,
+        model: &str,
+        cx: &ProviderCx,
+    ) -> Result<Vec<VoiceInfo>, ModelError> {
+        let url = format!(
+            "{}/models?output_modalities=speech",
+            self.batch_endpoint(cx)
+        );
+        let request = self.apply_auth(HttpRequest::get(&url), cx);
+        let value = post_json(&*self.http, request).await?;
+        Ok(value
+            .get("data")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find(|m| m.get("id").and_then(Value::as_str) == Some(model))
+            .and_then(|m| m.get("supported_voices"))
+            .and_then(Value::as_array)
+            .map(|voices| voices.iter().filter_map(voice_from_value).collect())
+            .unwrap_or_default())
     }
 
     /// `Unsupported` for a brand with no batch API — the guard every batch method runs first so an
@@ -1818,7 +1858,7 @@ impl Provider for OpenAiCompatProvider {
 
     async fn speech(&self, req: SpeechRequest, cx: &ProviderCx) -> Result<AudioStream, ModelError> {
         let url = self.url_for(cx, &req.model, "audio/speech")?;
-        let body = speech_request_to_openai(&req);
+        let body = speech_request_to_openai(&req, self.brand.speech_voice_field);
         let http_req = self.apply_auth(HttpRequest::post(&url).json(body), cx);
         let resp = send_checked(&*self.http, http_req).await?;
 
@@ -1879,13 +1919,25 @@ impl Provider for OpenAiCompatProvider {
                 Err(e) => declared_voices(cx, model).ok_or(e),
             };
         }
-        // 3. Config-declared fallback. For an upstream llmleaf cannot enumerate itself and that has no
-        //    fetchable catalog (e.g. a TTS model proxied through OpenRouter), the operator — who knows
-        //    their deployment's ground truth — declares the voices under `[providers.settings.voices]`.
-        //    We return exactly what they declared; we never guess a voice id (a wrong one would only
-        //    fail at synthesis).
+        // 3. The brand's model catalog, when it publishes voices per model (OpenRouter). Not every
+        //    speech model there names any, so an empty answer moves on to the declared list.
+        let mut catalog_error = None;
+        if self.brand.catalog_voices {
+            match self.fetch_catalog_voices(model, cx).await {
+                Ok(voices) if !voices.is_empty() => return Ok(voices),
+                Ok(_) => {}
+                Err(e) => catalog_error = Some(e),
+            }
+        }
+        // 4. Config-declared fallback. For an upstream llmleaf cannot enumerate itself, the operator —
+        //    who knows their deployment's ground truth — declares the voices under
+        //    `[providers.settings.voices]`. We return exactly what they declared; we never guess a voice
+        //    id (a wrong one would only fail at synthesis).
         if let Some(voices) = declared_voices(cx, model) {
             return Ok(voices);
+        }
+        if let Some(e) = catalog_error {
+            return Err(e);
         }
         Err(ModelError::Unsupported(format!(
             "provider '{}' does not list voices for '{model}' \
@@ -1946,7 +1998,12 @@ impl Provider for OpenAiCompatProvider {
         // mapping (the surface returns it as-is). JSON shapes (`json`/`verbose_json`) parse into the
         // canonical transcript; an unset format defaults to `json`.
         let text_body = matches!(req.response_format.as_deref(), Some("text" | "srt" | "vtt"));
-        let upstream_format = req.response_format.as_deref().unwrap_or("json");
+        let upstream_format = match req.response_format.as_deref().unwrap_or("json") {
+            // OpenAI's `gpt-*-transcribe` models answer 400 to `verbose_json`. `json` carries the same
+            // transcript, without the language and duration these models do not report.
+            "verbose_json" if transcribes_plain_json_only(&req.model) => "json",
+            format => format,
+        };
 
         let mut form = MultipartForm::new()
             .text("model", req.model.clone())
@@ -2166,6 +2223,12 @@ impl Provider for OpenAiCompatProvider {
     }
 }
 
+/// Whether `model` is one of OpenAI's `gpt-*-transcribe` models, which only take the `json` transcript
+/// format (Whisper takes them all).
+fn transcribes_plain_json_only(model: &str) -> bool {
+    model.starts_with("gpt-") && model.contains("-transcribe")
+}
+
 /// Best-effort MIME from a filename extension — providers detect the container by extension, but a
 /// sensible `Content-Type` on the multipart part keeps strict gateways happy.
 fn guess_audio_mime(filename: &str) -> &'static str {
@@ -2263,6 +2326,111 @@ mod tests {
             p.voices("mistralai/other", &cx).await,
             Err(ModelError::Unsupported(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn openrouter_voices_come_from_its_speech_catalog() {
+        let http = crate::fake::FakeHttpTransport::new(|req| {
+            assert!(
+                req.url.ends_with("/models?output_modalities=speech"),
+                "{}",
+                req.url
+            );
+            Ok(crate::fake::FakeResponse::ok_json(
+                &serde_json::json!({ "data": [
+                    { "id": "hexgrad/kokoro-82m", "supported_voices": ["af_alloy", "af_bella"] },
+                    { "id": "fish-audio/s1", "supported_voices": null }
+                ]}),
+            ))
+        });
+        let p = OpenAiCompatProvider::for_kind("openrouter", &http_only(http)).unwrap();
+        let cx = voices_cx();
+        let voices = p.voices("hexgrad/kokoro-82m", &cx).await.unwrap();
+        let ids: Vec<&str> = voices.iter().map(|v| v.id.as_str()).collect();
+        assert_eq!(ids, ["af_alloy", "af_bella"]);
+        // A speech model the catalog names no voices for is not an empty catalog.
+        assert!(matches!(
+            p.voices("fish-audio/s1", &cx).await,
+            Err(ModelError::Unsupported(_))
+        ));
+    }
+
+    fn http_only(http: crate::fake::FakeHttpTransport) -> crate::transport::Transports {
+        crate::transport::Transports {
+            http: std::sync::Arc::new(http),
+            realtime: std::sync::Arc::new(crate::fake::FakeRealtimeTransport::scripted(Vec::new())),
+        }
+    }
+
+    #[tokio::test]
+    async fn speech_names_the_voice_the_way_each_brand_reads_it() {
+        for (kind, field, other) in [
+            ("mistral", "voice_id", "voice"),
+            ("openai", "voice", "voice_id"),
+            ("openrouter", "voice", "voice_id"),
+        ] {
+            let http = crate::fake::FakeHttpTransport::new(move |req| {
+                let crate::transport::HttpBody::Json(body) = &req.body else {
+                    panic!("speech is a JSON request");
+                };
+                assert_eq!(body[field], "en_paul_happy", "{kind}");
+                assert!(body.get(other).is_none(), "{kind}");
+                Ok(crate::fake::FakeResponse::ok_json(
+                    &serde_json::json!({ "audio_data": "SUQz" }),
+                ))
+            });
+            let p = OpenAiCompatProvider::for_kind(kind, &http_only(http)).unwrap();
+            let req = SpeechRequest {
+                model: "tts".into(),
+                input: "hi".into(),
+                voice: "en_paul_happy".into(),
+                response_format: Some("mp3".into()),
+                speed: None,
+                extra: Map::new(),
+            };
+            let stream = p.speech(req, &voices_cx()).await.unwrap();
+            let audio = llmleaf_model::collect_audio(stream).await.unwrap();
+            assert_eq!(&audio.data[..], b"ID3");
+        }
+    }
+
+    #[tokio::test]
+    async fn gpt_transcribe_models_are_asked_for_plain_json() {
+        for (model, format) in [
+            ("gpt-4o-transcribe", "json"),
+            ("gpt-4o-mini-transcribe-2025-12-15", "json"),
+            ("whisper-1", "verbose_json"),
+        ] {
+            let http = crate::fake::FakeHttpTransport::new(move |req| {
+                let crate::transport::HttpBody::Multipart(form) = &req.body else {
+                    panic!("OpenAI transcription is multipart");
+                };
+                let sent = form.parts.iter().find_map(|p| match p {
+                    crate::transport::MultipartPart::Text { name, value }
+                        if name == "response_format" =>
+                    {
+                        Some(value.as_str())
+                    }
+                    _ => None,
+                });
+                assert_eq!(sent, Some(format), "{model}");
+                Ok(crate::fake::FakeResponse::ok_json(
+                    &serde_json::json!({ "text": "hello" }),
+                ))
+            });
+            let p = OpenAiCompatProvider::for_kind("openai", &http_only(http)).unwrap();
+            let req = TranscriptionRequest {
+                model: model.into(),
+                audio: bytes::Bytes::from_static(b"RIFF"),
+                filename: "audio.wav".into(),
+                language: None,
+                prompt: None,
+                response_format: Some("verbose_json".into()),
+                temperature: None,
+                extra: Map::new(),
+            };
+            assert_eq!(p.transcribe(req, &voices_cx()).await.unwrap().text, "hello");
+        }
     }
 
     #[tokio::test]

@@ -923,11 +923,12 @@ fn rerank_usage(value: &Value) -> Usage {
 /// Canonical speech request → OpenAI wire JSON. OpenAI's own response is the raw audio file (the
 /// provider streams it as bytes), but some OpenAI-wire brands wrap it in JSON — see
 /// [`decode_speech_envelope`] for that path.
-pub fn speech_request_to_openai(req: &SpeechRequest) -> Value {
+/// `voice_field` is the name the brand reads the voice from (`voice`, or Mistral's `voice_id`).
+pub fn speech_request_to_openai(req: &SpeechRequest, voice_field: &str) -> Value {
     let mut obj = Map::new();
     obj.insert("model".into(), json!(req.model));
     obj.insert("input".into(), json!(req.input));
-    obj.insert("voice".into(), json!(req.voice));
+    obj.insert(voice_field.into(), json!(req.voice));
     if let Some(fmt) = &req.response_format {
         obj.insert("response_format".into(), json!(fmt));
     }
